@@ -2,6 +2,40 @@
 
 Notable changes to this project are documented in this file.
 
+## 0.14.1 - 2026-08-30
+
+Version 0.14.1 updates the development and compatibility-test baseline to
+markdown-it 15 and removes a few redundant initialization and transform steps.
+It does not change the public syntax, options, generated HTML contract, runtime
+dependencies, or peer-dependency policy.
+
+### Development compatibility
+
+- Updated the development integration stack to markdown-it 15.0.1,
+  markdown-it-attrs 5.0.1, figure-with-p-caption 0.21.0, and the current
+  CJK-break, footnote, and Japanese strong-emphasis companion versions.
+- Removed the legacy `markdown-it-meta` development fixture while retaining
+  generic `env.meta` / `md.meta` input support and regression coverage.
+- Added a dedicated markdown-it 15 compatibility runner covering public parser
+  classes, package-root and `markdown-it/browser` exports, the `default`,
+  `commonmark`, and `zero` presets, reference-label metadata, and processed
+  image-alt children.
+- Included the compatibility runner in the default `npm test` command and
+  exposed it directly as `npm run test:markdown-it-compat`.
+- Documented the markdown-it 15 compatibility baseline and the remaining
+  private-rule inspection boundary used for optional `markdown-it-attrs`
+  detection.
+
+### Internal performance
+
+- Registered the semantic core transform by trying public `Ruler.after()`
+  anchors directly, removing a redundant private rule-table scan during plugin
+  initialization.
+- Reused immutable built-in alias arrays when extending semantics with runtime
+  `semanticContainerSc` aliases, copying only runtime literal-alias arrays.
+- Built titlepage inline children and reconstructed inline content in one pass,
+  removing a second traversal and its intermediate array.
+
 ## 0.14.0 - 2026-07-22
 
 Version 0.14.0 refines the English and Japanese semantic catalog, makes the

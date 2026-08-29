@@ -55,6 +55,8 @@ Call `.use(mditSemanticContainer, options)` only once per `markdown-it` instance
 
 This package is ESM-only and uses JSON import attributes for the built-in semantic catalogs.
 Use Node.js `>=20.18.3` or a bundler/runtime that supports ESM plus JSON import attributes.
+Compatibility is tested against markdown-it 15, including its package-root and
+`markdown-it/browser` exports.
 
 ## Syntax
 
@@ -486,7 +488,7 @@ For semantic alias/hide configuration, `sc` data is read in priority order:
 2. `state.env.frontmatter.sc`
 3. `state.env.meta.sc`
 4. `md.frontmatter.sc` (`markdown-it-front-matter` style)
-5. `md.meta.sc` (`markdown-it-meta` style)
+5. `md.meta.sc` (generic parser integration)
 
 For `md.frontmatter.sc` / `md.meta.sc`, this plugin only consumes values from the current render context (front matter token present) or when object reference changed, to avoid leaking stale metadata across renders.
 The reserved `sc.titlepage` key is a plugin control flag, not a semantic alias entry, so it is ignored by the alias/hide normalizer.
@@ -504,18 +506,6 @@ const env = {
   }
 }
 md.render(markdownCont, env)
-```
-
-`markdown-it-meta` example (no manual env bridge):
-
-```js
-import mdit from 'markdown-it'
-import mditMeta from 'markdown-it-meta'
-import mditSemanticContainer from '@peaceroad/markdown-it-hr-sandwiched-semantic-container'
-
-const md = mdit()
-  .use(mditMeta)
-  .use(mditSemanticContainer)
 ```
 
 `markdown-it-front-matter` example (bring your own parser):

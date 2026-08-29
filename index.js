@@ -267,11 +267,10 @@ const mergeSemanticsWithScAliases = (baseSemantics, aliasBySemantic) => {
     const sem = baseSemantics[i]
     const additions = aliasBySemantic.get(sem.name)
     if (!additions || additions.size === 0) continue
-    const aliases = sem.aliases.length ? sem.aliases.slice() : []
     const literalAliases = Array.isArray(sem.literalAliases) && sem.literalAliases.length
       ? sem.literalAliases.slice()
       : []
-    const seen = new Set(aliases)
+    const seen = new Set(sem.aliases)
     for (let ai = 0; ai < literalAliases.length; ai++) {
       seen.add(literalAliases[ai])
     }
@@ -285,7 +284,6 @@ const mergeSemanticsWithScAliases = (baseSemantics, aliasBySemantic) => {
     if (changed) {
       semantics[i] = {
         ...sem,
-        aliases,
         literalAliases,
       }
     }
@@ -1518,7 +1516,6 @@ const hasCoreRule = (md, name) => (
 const registerCoreRuleAfterSafeAnchor = (md, ruleName, handler) => {
   for (let i = 0; i < SAFE_CORE_ANCHOR_FALLBACK_ORDER.length; i++) {
     const anchor = SAFE_CORE_ANCHOR_FALLBACK_ORDER[i]
-    if (!hasCoreRule(md, anchor)) continue
     try {
       md.core.ruler.after(anchor, ruleName, handler)
       return

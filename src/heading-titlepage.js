@@ -265,8 +265,10 @@ const createFrontmatterTitlepageFinder = (semantics, findHeadingTitlepage = crea
 const applyHeadingTitlepageParts = (state, inlineToken, sem, parts) => {
   if (!inlineToken || !Array.isArray(parts) || parts.length === 0) return
   const children = []
+  let content = ''
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i]
+    content += part.content || ''
     if (part.kind === 'text') {
       appendTextPart(state, children, part.content)
       continue
@@ -275,7 +277,7 @@ const applyHeadingTitlepageParts = (state, inlineToken, sem, parts) => {
   }
   if (children.length === 0) return
   inlineToken.children = children
-  inlineToken.content = parts.map((part) => part.content || '').join('')
+  inlineToken.content = content
 }
 
 const setHeadingTitlepageContainer = (semantics) => (state, hrType, sc, sci) => {

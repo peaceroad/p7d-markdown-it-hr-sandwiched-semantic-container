@@ -4,7 +4,6 @@ import path from 'path'
 import mdit from 'markdown-it'
 import mditAttrs from 'markdown-it-attrs'
 import mditFrontMatter from 'markdown-it-front-matter'
-import mditMeta from 'markdown-it-meta'
 import mditSemanticContainer from '../index.js'
 import mditCjkBreaks from '@peaceroad/markdown-it-cjk-breaks-mod'
 import mditFootnoteHere from '@peaceroad/markdown-it-footnote-here'
@@ -147,7 +146,6 @@ const mdLabelControlGitHubInlineTitleOff = mdit().use(mditAttrs).use(mditSemanti
   githubTypeInlineLabel: true,
   labelControl: false
 })
-const mdMetaSc = mdit().use(mditMeta).use(mditSemanticContainer)
 const parseFrontMatterNotice = (raw) => {
   const source = String(raw || '')
   const noticeMatch = source.match(/(?:^|\n)\s*notice\s*:\s*["']?([^"'\n]+)["']?\s*$/m)
@@ -820,6 +818,14 @@ pass = runDirectTest('semanticContainerWarnings reset on env reuse', pass, () =>
   assert.strictEqual(env.semanticContainerWarnings.length, 0)
 })
 
+pass = runDirectTest('sc alias via env.meta.sc', pass, () => {
+  const env = { meta: { sc: { notice: '特別通知' } } }
+  const markdown = '---\n\n特別通知：本文。\n\n---\n'
+  const html = md.render(markdown, env)
+  assert.strictEqual(html.includes('<section class="sc-notice"'), true)
+  assert.strictEqual(html.includes('特別通知'), true)
+})
+
 pass = runDirectTest('sc alias via env.frontmatter.sc', pass, () => {
   const env = { frontmatter: { sc: { notice: '特別通知' } } }
   const markdown = '---\n\n特別通知：本文。\n\n---\n'
@@ -839,19 +845,6 @@ pass = runDirectTest('semanticContainerSc precedence over env.frontmatter.sc', p
   const html = md.render(markdown, env)
   assert.strictEqual(html.includes('<section class="sc-notice"'), true)
   assert.strictEqual(html.includes('先頭入力'), true)
-})
-
-pass = runDirectTest('sc alias via markdown-it-meta', pass, () => {
-  const markdown = '---\nsc:\n  notice: "特別通知"\n---\n\n---\n\n特別通知：本文。\n\n---\n'
-  const html = mdMetaSc.render(markdown)
-  assert.strictEqual(html.includes('<section class="sc-notice"'), true)
-  assert.strictEqual(html.includes('特別通知'), true)
-})
-
-pass = runDirectTest('markdown-it-meta sc does not leak to next render', pass, () => {
-  mdMetaSc.render('---\nsc:\n  notice: "特別通知"\n---\n\n---\n\n特別通知：本文。\n\n---\n')
-  const html = mdMetaSc.render('---\n\n特別通知：本文。\n\n---\n')
-  assert.strictEqual(html.includes('<section class="sc-notice"'), false)
 })
 
 pass = runDirectTest('sc alias via markdown-it-front-matter (md.frontmatter.sc)', pass, () => {
