@@ -1,12 +1,10 @@
-import { resolveLabelControl } from './label-control.js'
-import { resolveContainerMaps, createContainerStartToken, createContainerEndToken } from './container-token.js'
-import { createTextToken, createWrappedLabelTokens } from './label-token-builder.js'
+import { wrapContainer } from './container-token.js'
+import { createTextToken, createJointSpanTokens, createWrappedLabelTokens } from './label-token-builder.js'
 
 const semanticsHalfJoint = '[:.]'
 const semanticsFullJoint = '[　：。．]'
 const CODE_STAR = 42
 const CODE_UNDERSCORE = 95
-const CODE_HASH = 35
 const CODE_SPACE = 32
 
 const escapeRegExp = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -114,51 +112,21 @@ const stripLeadingLabelFromChildren = (children, sc) => {
   }
 }
 
-const createStandardContainerApplier = (semantics) => (state, hrType, sc, sci, optLocal) => {
-  const tokens = state.tokens
-  let nJump = 0
-  let rs = sc.range[0]
-  let re = sc.range[1]
+const createStandardContainerApplier = (semantics) => (state, hrType, sc, sci, optLocal, edits) => {
   const sem = semantics[sc.sn]
-
-  // for continued semantic container.
-  if(sci > 1) {
-    rs += sci - 1
-    re += sci - 1
-  }
-  const { startMap, endMap } = resolveContainerMaps(tokens, rs, re, hrType)
-  const nt = tokens[rs + 1]
+  const { inline: nt, hideLabel, labelText } = wrapContainer(state, sem, sc, hrType, sci, optLocal, edits)
   const ntChildren = nt.children
-  const startToken = tokens[rs]
-  const defaultHideLabel = sem.hideLabel || !!optLocal.scHideSet?.has(sem.name)
-  const labelControl = optLocal.labelControl
-    ? resolveLabelControl(startToken, nt, undefined, !!optLocal.labelControlInlineFallback)
-    : null
-  const hideLabel = labelControl ? !!labelControl.hide : defaultHideLabel
-  const labelText = labelControl && !labelControl.hide ? labelControl.value : sc.actualName
   const labelJoint = hideLabel ? '' : sc.actualNameJoint
 
-  const sToken = createContainerStartToken(
-    state,
-    sem,
-    hideLabel,
-    sc.actualName,
-    startMap
-  )
-  tokens.splice(rs, 0, sToken)
-
-  const eToken = createContainerEndToken(state, sem, endMap)
-
-  if(sci !== -1) {
-    tokens.splice(re + 1, 1, eToken)
-    if (!sc.continued) {
-      tokens.splice(rs - 1, 1)
-    }
-  } else {
-    tokens.splice(re + 1, 0, eToken)
+  // The space separating an attribute suffix can also be the label's
+  // required separator. Either parser may have removed it already.
+  const firstText = ntChildren?.[0]
+  if (sc.hasHalfJoint && sc.actualContNoStrong.endsWith(' ') && firstText?.type === 'text'
+    && firstText.content === sc.actualContNoStrong.slice(0, -1)) {
+    firstText.content = ''
   }
 
-  if(hideLabel) {
+  if (hideLabel) {
     nt.content = removeLiteralPrefix(nt.content, sc.actualCont)
     nt.content = removeLiteralPrefix(nt.content, sc.actualContNoStrong)
     if (sc.hasLastJoint) {
@@ -166,12 +134,9 @@ const createStandardContainerApplier = (semantics) => (state, hrType, sc, sci, o
     }
     stripLeadingLabelFromChildren(ntChildren, sc)
     nt.content = trimLeadingAsciiSpaces(nt.content)
-    return nJump
+    return
   }
 
-  if (nt.content?.charCodeAt(0) === CODE_HASH) {
-    nJump += 2
-  }
   if (nt.content && (
     (nt.content.charCodeAt(0) === CODE_STAR && nt.content.charCodeAt(1) === CODE_STAR)
     || (nt.content.charCodeAt(0) === CODE_UNDERSCORE && nt.content.charCodeAt(1) === CODE_UNDERSCORE)
@@ -189,52 +154,20 @@ const createStandardContainerApplier = (semantics) => (state, hrType, sc, sci, o
         if (strongLabel) {
           foundLabelStrong = true
 
-          let textAfterStrongIndex = -1
-          for (let j = i + 3; j < ntChildren.length; j++) {
-            if (ntChildren[j] && ntChildren[j].type === 'text') {
-              textAfterStrongIndex = j
-              break
-            }
-          }
-
           ntChildren[i].attrJoin('class', sem.labelClass)
           ntChildren[i + 1].content = labelText
-          let hasDisplayJoint = false
-          let jointSpan
-          let jointContent
-          let jointSpanClose
-          if (labelJoint) {
-            hasDisplayJoint = true
-            jointSpan = new state.Token('span_open', 'span', 1)
-            jointSpan.attrJoin('class', sem.labelJointClass)
-            jointContent = new state.Token('text', '', 0)
-            jointContent.content = labelJoint
-            jointSpanClose = new state.Token('span_close', 'span', -1)
+          // Finish edits to the body before inserting the joint inside strong.
+          if (strongLabel.joint && strongLabel.trailingSpaces) {
+            for (let j = i + 3; j < ntChildren.length; j++) {
+              if (ntChildren[j]?.type !== 'text') continue
+              ntChildren[j].content = ' ' + trimLeadingAsciiSpaces(ntChildren[j].content)
+              break
+            }
+          } else if (!strongLabel.joint && sc.hasLastJoint && ntChildren[i + 3]?.content) {
+            ntChildren[i + 3].content = removeLiteralPrefix(ntChildren[i + 3].content, sc.actualNameJoint)
           }
-
-          if (strongLabel.joint) {
-            const trailingSpaces = strongLabel.trailingSpaces || ''
-            if (hasDisplayJoint) {
-              ntChildren.splice(i + 2, 0, jointSpan, jointContent, jointSpanClose)
-            }
-
-            if (textAfterStrongIndex !== -1) {
-              const adjustedTextIndex = textAfterStrongIndex + (hasDisplayJoint ? 3 : 0)
-              if (trailingSpaces) {
-                if (ntChildren[adjustedTextIndex].content === '') {
-                  ntChildren[adjustedTextIndex].content = ' '
-                } else {
-                  ntChildren[adjustedTextIndex].content = ' ' + trimLeadingAsciiSpaces(ntChildren[adjustedTextIndex].content)
-                }
-              }
-            }
-          } else if (sc.hasLastJoint) {
-            if (ntChildren[i + 3] && ntChildren[i + 3].content) {
-              ntChildren[i + 3].content = removeLiteralPrefix(ntChildren[i + 3].content, sc.actualNameJoint)
-            }
-            if (hasDisplayJoint) {
-              ntChildren.splice(i + 2, 0, jointSpan, jointContent, jointSpanClose)
-            }
+          if (labelJoint && (strongLabel.joint || sc.hasLastJoint)) {
+            ntChildren.splice(i + 2, 0, ...createJointSpanTokens(state, sem.labelJointClass, labelJoint))
           }
           break
         }
@@ -271,7 +204,6 @@ const createStandardContainerApplier = (semantics) => (state, hrType, sc, sci, o
       ]
       ntChildren.splice(0, 0, ...labelTokens)
     }
-    nJump += 3
   } else {
     const firstChild = ntChildren?.[0]
     if (sc.hasHalfJoint && firstChild?.content) {
@@ -292,35 +224,21 @@ const createStandardContainerApplier = (semantics) => (state, hrType, sc, sci, o
       ),
     ]
     ntChildren.splice(0, 0, ...labelTokens)
-    nJump += 3
   }
 
-  if (optLocal.removeJointAtLineEnd) {
-    let jointIsAtLineEnd = false
-    if (ntChildren && ntChildren.length > 0) {
-      const lastToken = ntChildren[ntChildren.length - 1]
-      if (lastToken.type === 'text' && isAsciiSpacesOnly(lastToken.content)) {
-        jointIsAtLineEnd = true
-        lastToken.content = ''
-      } else if (lastToken.type === 'strong_close') {
-        jointIsAtLineEnd = true
-      } else if (lastToken.type === 'span_close') {
-        jointIsAtLineEnd = true
+  if (optLocal.removeJointAtLineEnd && labelJoint) {
+    // The three joint tokens are followed by the label wrapper's close.
+    // A strong or span at the end of the body is unrelated.
+    const joint = ntChildren.findIndex(child =>
+      child.type === 'span_open' && child.attrGet('class') === sem.labelJointClass)
+    if (joint !== -1) {
+      for (let i = joint + 4; i < ntChildren.length; i++) {
+        if (ntChildren[i].type !== 'text' || !isAsciiSpacesOnly(ntChildren[i].content)) return
       }
-    }
-
-    if (jointIsAtLineEnd) {
-      for (let i = 0; i < ntChildren.length - 2; i++) {
-        const className = ntChildren[i] && ntChildren[i].attrGet ? ntChildren[i].attrGet('class') : ''
-        if (className && className.includes('-label-joint')) {
-          ntChildren.splice(i, 3)
-          break
-        }
-      }
+      ntChildren.length = joint + 4
+      ntChildren.splice(joint, 3)
     }
   }
-
-  return nJump
 }
 
 export { createStandardContainerApplier }

@@ -1,5 +1,5 @@
-import { resolveContainerMaps, createContainerStartToken, createContainerEndToken } from './container-token.js'
-import { parseHeadingRank } from './container-range.js'
+import { wrapContainer } from './container-token.js'
+import { parseHeadingRank, resolveHeadingSectionRangeEnd } from './container-range.js'
 import { createTextToken } from './label-token-builder.js'
 
 const EN_TITLEPAGE_RE = /^(Chapter|Part|Appendix)(\s+)([0-9]{1,3}|[A-Za-z]{1,3}|[IVXLCDMivxlcdm]{1,8})([.:：．])?(?:(\s+)(.+))?$/i
@@ -223,27 +223,10 @@ const createHeadingTitlepageMatcher = (semantics) => {
   }
 }
 
-const resolveFrontmatterTitlepageRangeEnd = (tokens, startIndex) => {
-  const startLevel = tokens[startIndex]?.level
-  if (!Number.isInteger(startLevel)) return -1
-
-  for (let i = startIndex + 1; i < tokens.length; i++) {
-    const token = tokens[i]
-    if (token.level < startLevel) return i
-
-    if (token.type === 'heading_open' && token.level === startLevel) {
-      const rank = parseHeadingRank(token)
-      if (rank === 1 || rank === 2) return i
-    }
-  }
-
-  return tokens.length
-}
-
 const createFrontmatterTitlepageFinder = (semantics, findHeadingTitlepage = createHeadingTitlepageMatcher(semantics)) => {
   if (!findHeadingTitlepage) return null
 
-  return (state) => {
+  return (state, boundaries) => {
     const tokens = state?.tokens
     if (!Array.isArray(tokens) || tokens.length === 0) return null
 
@@ -251,7 +234,8 @@ const createFrontmatterTitlepageFinder = (semantics, findHeadingTitlepage = crea
     const matchedSemantic = findHeadingTitlepage(state, startIndex)
     if (!matchedSemantic) return null
 
-    const rangeEnd = resolveFrontmatterTitlepageRangeEnd(tokens, startIndex)
+    // An h2 nested in a generated container belongs to that container.
+    const rangeEnd = resolveHeadingSectionRangeEnd(tokens, startIndex, boundaries, 2)
     if (rangeEnd < 0) return null
 
     return {
@@ -280,40 +264,10 @@ const applyHeadingTitlepageParts = (state, inlineToken, sem, parts) => {
   inlineToken.content = content
 }
 
-const setHeadingTitlepageContainer = (semantics) => (state, hrType, sc, sci) => {
-  const tokens = state.tokens
-  let rs = sc.range[0]
-  let re = sc.range[1]
+const setHeadingTitlepageContainer = (semantics) => (state, hrType, sc, sci, opt, edits) => {
   const sem = semantics[sc.sn]
-
-  if (sci > 1) {
-    rs += sci - 1
-    re += sci - 1
-  }
-
-  applyHeadingTitlepageParts(state, tokens[rs + 1], sem, sc.titlepageParts)
-
-  const { startMap, endMap } = resolveContainerMaps(tokens, rs, re, hrType)
-  const sToken = createContainerStartToken(
-    state,
-    sem,
-    false,
-    '',
-    startMap
-  )
-  tokens.splice(rs, 0, sToken)
-
-  const eToken = createContainerEndToken(state, sem, endMap)
-  if (sci !== -1) {
-    tokens.splice(re + 1, 1, eToken)
-    if (!sc.continued) {
-      tokens.splice(rs - 1, 1)
-    }
-  } else {
-    tokens.splice(re + 1, 0, eToken)
-  }
-
-  return 0
+  const { inline } = wrapContainer(state, sem, sc, hrType, sci, opt, edits)
+  applyHeadingTitlepageParts(state, inline, sem, sc.titlepageParts)
 }
 
 export {

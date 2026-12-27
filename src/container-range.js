@@ -3,31 +3,20 @@
 // - standalone paragraph path: return the index after paragraph_close
 // Standard/bracket appliers rely on that offset when they insert wrappers.
 const resolveContainerRangeEnd = (tokens, startIndex, hrType) => {
-  let endIndex = startIndex
-  let paragraphCloseIndex = -1
-
-  while (endIndex < tokens.length) {
-    const tokenAtEnd = tokens[endIndex]
-    if (tokenAtEnd.type === 'hr') {
-      if (hrType && tokenAtEnd.markup.includes(hrType)) {
-        return endIndex
-      }
-      endIndex++
-      continue
+  if (!hrType) {
+    for (let i = startIndex; i < tokens.length; i++) {
+      if (tokens[i].type === 'paragraph_close') return i + 1
     }
-
-    if (tokenAtEnd.type === 'paragraph_close' && paragraphCloseIndex === -1) {
-      paragraphCloseIndex = endIndex
-      if (!hrType) {
-        return paragraphCloseIndex + 1
-      }
-    }
-
-    endIndex++
+    return tokens.length
   }
 
-  if (hrType) return -1
-  return paragraphCloseIndex !== -1 ? paragraphCloseIndex + 1 : endIndex
+  const level = tokens[startIndex]?.level
+  for (let i = startIndex; i < tokens.length; i++) {
+    const token = tokens[i]
+    if (token.level < level) return -1
+    if (token.level === level && token.type === 'hr' && token.markup.startsWith(hrType)) return i
+  }
+  return -1
 }
 
 const parseHeadingRank = (token) => {
@@ -41,21 +30,32 @@ const parseHeadingRank = (token) => {
 // - standalone heading path returns the exclusive token index where the section ends
 // - the section closes before a same-level or higher-level heading at the same nesting level
 // - the section also closes before leaving the parent structure (token.level drop)
-const resolveHeadingSectionRangeEnd = (tokens, startIndex) => {
+const resolveHeadingSectionRangeEnd = (tokens, startIndex, boundaries, stopRank = parseHeadingRank(tokens?.[startIndex])) => {
   const startToken = tokens?.[startIndex]
-  const startRank = parseHeadingRank(startToken)
   const startLevel = startToken?.level
-  if (!startRank || !Number.isInteger(startLevel)) return -1
+  if (!stopRank || !Number.isInteger(startLevel)) return -1
 
+  // Generated html_block wrappers have no native nesting level. Ignore
+  // headings in child containers and stop at our own parent's close.
+  let depth = 0
   for (let i = startIndex + 1; i < tokens.length; i++) {
     const token = tokens[i]
+    if (token.type === 'html_block') {
+      const boundary = boundaries?.get(token)
+      if (boundary) {
+        depth += boundary
+        if (depth < 0) return i
+        continue
+      }
+    }
+    if (depth) continue
     if (token.level < startLevel) {
       return i
     }
 
     if (token.type === 'heading_open' && token.level === startLevel) {
       const rank = parseHeadingRank(token)
-      if (rank && rank <= startRank) {
+      if (rank && rank <= stopRank) {
         return i
       }
     }

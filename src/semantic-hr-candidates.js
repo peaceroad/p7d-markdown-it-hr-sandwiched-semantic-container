@@ -15,18 +15,19 @@ const parseHrTypeAtLine = (state, line) => {
 
   const marker = state.src.charCodeAt(start)
   if (marker !== CODE_STAR && marker !== CODE_MINUS && marker !== CODE_UNDERSCORE) return ''
-  let count = 0
+  // attrs can promote a paragraph such as "--- {#box}" to hr in core.
+  // Three markers suffice here. The live hr token decides eligibility.
+  let count = 1
 
-  for (let i = start; i < max; i++) {
+  for (let i = start + 1; i < max; i++) {
     const code = state.src.charCodeAt(i)
     if (code === marker) {
-      count++
-      continue
+      if (++count === 3) return String.fromCharCode(marker)
+    } else if (!isAsciiWhitespace(code)) {
+      break
     }
-    if (!isAsciiWhitespace(code)) return ''
   }
-  if (count < 3) return ''
-  return String.fromCharCode(marker)
+  return ''
 }
 
 const createCandidateKey = (line, hrType) => String(line) + KEY_SEP + hrType

@@ -58,12 +58,14 @@ const getAndRemoveInlineTailLabel = (inlineToken, attrName = LABEL_ATTR) => {
   if (!inlineToken || !Array.isArray(inlineToken.children) || inlineToken.children.length === 0) return undefined
 
   let textToken = null
+  let textIndex = -1
   for (let i = inlineToken.children.length - 1; i >= 0; i--) {
     const child = inlineToken.children[i]
     if (!child) continue
     if (child.type !== 'text') return undefined
     if (!child.content) continue
     textToken = child
+    textIndex = i
     break
   }
   if (!textToken || !textToken.content) return undefined
@@ -79,9 +81,13 @@ const getAndRemoveInlineTailLabel = (inlineToken, attrName = LABEL_ATTR) => {
   const matched = match[0]
   const value = match[1] ?? match[2] ?? match[3] ?? ''
   textToken.content = content.slice(0, contentLength - matched.length)
+  const previous = inlineToken.children[textIndex - 1]
+  const ownLine = !textToken.content && previous?.type === 'softbreak'
+  if (ownLine) inlineToken.children.splice(textIndex - 1, 2)
 
   if (typeof inlineToken.content === 'string' && inlineToken.content.endsWith(matched)) {
     inlineToken.content = inlineToken.content.slice(0, inlineToken.content.length - matched.length)
+    if (ownLine && inlineToken.content.endsWith('\n')) inlineToken.content = inlineToken.content.slice(0, -1)
   }
 
   return value

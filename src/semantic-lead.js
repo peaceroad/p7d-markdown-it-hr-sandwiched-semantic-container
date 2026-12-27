@@ -4,15 +4,6 @@ const addLead = (leads, value) => {
   if (value) leads.add(value.toLowerCase())
 }
 
-const getLiteralLeadKeys = (raw) => {
-  if (!raw) return null
-  const value = String(raw).trim()
-  if (!value) return null
-  const leads = new Set()
-  addLead(leads, value[0])
-  return leads.size > 0 ? leads : null
-}
-
 // Computes a conservative FIRST set for the small regular-expression subset
 // used by built-in aliases. Unsupported constructs fail closed so the caller
 // keeps the semantic in the fallback bucket.
@@ -164,39 +155,30 @@ const parsePatternLeadKeys = (raw) => {
   return result.leads
 }
 
+const collectSemanticLeads = (sem) => {
+  const keys = new Set()
+  addLead(keys, sem.name?.trim()[0])
+  let hasUnknown = false
+  for (const alias of sem.aliases || []) {
+    const aliasKeys = parsePatternLeadKeys(alias)
+    if (!aliasKeys) hasUnknown = true
+    else for (const key of aliasKeys) keys.add(key)
+  }
+  for (const alias of sem.literalAliases || []) {
+    const lead = alias.trim()[0]
+    if (lead) addLead(keys, lead)
+    else hasUnknown = true
+  }
+  return { keys, hasUnknown }
+}
+
 const buildSemanticLeadCandidates = (semantics) => {
   const byLead = new Map()
   const fallback = []
 
   for (let sn = 0; sn < semantics.length; sn++) {
     const sem = semantics[sn]
-    const keys = new Set()
-    const semKeys = getLiteralLeadKeys(sem.name)
-    if (semKeys) {
-      for (const key of semKeys) keys.add(key)
-    }
-
-    let hasUnknown = false
-    const aliases = Array.isArray(sem.aliases) ? sem.aliases : []
-    for (let i = 0; i < aliases.length; i++) {
-      const aliasKeys = parsePatternLeadKeys(aliases[i])
-      if (!aliasKeys) {
-        hasUnknown = true
-        continue
-      }
-      for (const key of aliasKeys) keys.add(key)
-    }
-
-    const literalAliases = Array.isArray(sem.literalAliases) ? sem.literalAliases : []
-    for (let i = 0; i < literalAliases.length; i++) {
-      const aliasKeys = getLiteralLeadKeys(literalAliases[i])
-      if (!aliasKeys) {
-        hasUnknown = true
-        continue
-      }
-      for (const key of aliasKeys) keys.add(key)
-    }
-
+    const { keys, hasUnknown } = sem.leads || collectSemanticLeads(sem)
     if (keys.size === 0 || hasUnknown) {
       fallback.push(sn)
     }
@@ -231,4 +213,4 @@ const buildSemanticLeadCandidates = (semantics) => {
   return { candidatesByLead, fallback }
 }
 
-export { buildSemanticLeadCandidates }
+export { collectSemanticLeads, buildSemanticLeadCandidates }

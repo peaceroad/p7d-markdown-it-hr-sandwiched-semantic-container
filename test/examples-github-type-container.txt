@@ -150,8 +150,7 @@ Normal blockquote:
 [HTML]
 <section class="sc-caution" role="doc-notice">
 <p><strong class="sc-caution-label"><span class="sc-caution-label-joint">［</span>注意<span class="sc-caution-label-joint">］</span></strong></p>
-<pre><code>
-code block
+<pre><code>code block
 </code></pre>
 </section>
 
@@ -165,8 +164,7 @@ code block
 [HTML]
 <section class="sc-caution" role="doc-notice">
 <p><strong class="sc-caution-label"><span class="sc-caution-label-joint">［</span>注意<span class="sc-caution-label-joint">］</span></strong></p>
-<pre><code>
-code block
+<pre><code>code block
 </code></pre>
 <p>Paragraph あああ<strong>「string」</strong>あああcode block.</p>
 </section>

@@ -67,6 +67,7 @@ const createBracketWrappedLabelTokens = (
 
 export {
   createTextToken,
+  createJointSpanTokens,
   createWrappedLabelTokens,
   createBracketWrappedLabelTokens,
 }

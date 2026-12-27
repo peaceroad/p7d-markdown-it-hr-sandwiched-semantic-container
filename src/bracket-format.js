@@ -1,34 +1,11 @@
-import { buildSemanticLeadCandidates } from './semantic-lead.js'
-import {
-  SEMANTIC_LABEL_NUMBER_SUFFIX_PATTERN,
-  buildSemanticAliasPatternLists,
-} from './semantic-alias.js'
-import { resolveLabelControl } from './label-control.js'
-import { resolveContainerMaps, createContainerStartToken, createContainerEndToken } from './container-token.js'
-import { resolveContainerRangeEnd } from './container-range.js'
+import { wrapContainer } from './container-token.js'
+import { createCachedLabelMatcher } from './semantic-alias.js'
 import { resolveAutoJointLabelStyle } from './label-style.js'
 import { createTextToken, createWrappedLabelTokens, createBracketWrappedLabelTokens } from './label-token-builder.js'
 
-const createBracketFormat = (
-  semantics,
-  semanticLeadCandidates = buildSemanticLeadCandidates(semantics),
-  semanticAliasPatternLists = buildSemanticAliasPatternLists(semantics)
-) => {
-  const strongMark = '[*_]{2}'
-  const MATCH_CACHE_MAX = 128
-  const CACHE_MISS = 0
-  const CODE_STAR = 42
-  const CODE_UNDERSCORE = 95
-  const CODE_TAB = 9
-  const CODE_LF = 10
-  const CODE_VTAB = 11
-  const CODE_FF = 12
-  const CODE_CR = 13
+const createBracketFormat = (semantics, semanticLeadCandidates) => {
   const CODE_SPACE = 32
-  const CODE_FULLWIDTH_SPACE = 12288
   const CODE_LEFT_BRACKET = 91
-  const CODE_FULLWIDTH_LEFT_BRACKET = 65339
-  const BRACKET_LABEL_JOINT_KEEP = 'keep'
   const BRACKET_LABEL_JOINT_REMOVE = 'remove'
   const BRACKET_LABEL_JOINT_AUTO = 'auto'
   const removeLiteralPrefix = (value, prefix) => {
@@ -43,411 +20,76 @@ const createBracketFormat = (
     }
     return index === 0 ? value : value.slice(index)
   }
-  const ensureLeadingSpaceAfterLabel = (children, startIndex) => {
-    if (!Array.isArray(children)) return
-    for (let i = startIndex; i < children.length; i++) {
-      const token = children[i]
-      if (token?.type !== 'text' || !token.content) continue
-      if (token.content.charCodeAt(0) !== CODE_SPACE) {
-        token.content = ' ' + token.content
-      }
-      return
-    }
-  }
-  const isTrimWhitespaceCode = (code) => (
-    code === CODE_SPACE
-    || code === CODE_TAB
-    || code === CODE_LF
-    || code === CODE_VTAB
-    || code === CODE_FF
-    || code === CODE_CR
-    || code === CODE_FULLWIDTH_SPACE
-  )
-  const hasNonWhitespace = (value) => {
-    if (!value) return false
-    for (let i = 0; i < value.length; i++) {
-      if (!isTrimWhitespaceCode(value.charCodeAt(i))) return true
-    }
-    return false
-  }
-  const prependBracketLabelTokens = (state, sem, children, labelText, sc, useStrongWrapper, spaceMode) => {
-    const labelTokens = createBracketWrappedLabelTokens(
-      state,
-      useStrongWrapper,
-      sem.labelClass,
-      sem.labelJointClass,
-      sc.openBracket,
-      labelText,
-      sc.closeBracket
-    )
-    children.splice(0, 0, ...labelTokens)
-    const bodyStartIndex = labelTokens.length
-
-    if (sc.openBracket !== '[') return bodyStartIndex
-
-    if (spaceMode === 'force') {
-      const spaceAfterLabel = createTextToken(state, ' ')
-      children.splice(bodyStartIndex, 0, spaceAfterLabel)
-      return bodyStartIndex + 1
-    }
-
-    ensureLeadingSpaceAfterLabel(children, bodyStartIndex)
-    return bodyStartIndex
-  }
-  const resolvePlainLabelStyle = (labelText, bracketLabelJointMode) => {
-    return resolveAutoJointLabelStyle(labelText, bracketLabelJointMode === BRACKET_LABEL_JOINT_AUTO)
-  }
-  const prependPlainLabelTokens = (state, sem, children, labelText, useStrongWrapper, bracketLabelJointMode) => {
-    const { joint, spacer } = resolvePlainLabelStyle(labelText, bracketLabelJointMode)
-    const tokens = createWrappedLabelTokens(
-      state,
-      useStrongWrapper,
-      sem.labelClass,
-      labelText,
-      sem.labelJointClass,
-      joint
-    )
-    children.splice(0, 0, ...tokens)
-    const bodyStartIndex = tokens.length
-    if (spacer) {
-      ensureLeadingSpaceAfterLabel(children, bodyStartIndex)
-    }
-    return bodyStartIndex
-  }
   const stripBracketLabelPrefix = (inlineToken, children, sc) => {
-    if (inlineToken?.content) {
-      inlineToken.content = removeLiteralPrefix(inlineToken.content, sc.actualCont)
-      inlineToken.content = trimLeadingAsciiSpaces(inlineToken.content)
+    inlineToken.content = trimLeadingAsciiSpaces(removeLiteralPrefix(inlineToken.content, sc.actualCont))
+    let i = 0
+    while (children[i]?.type === 'text' && !children[i].content) i++
+    const label = sc.openBracket + sc.actualName + sc.closeBracket
+    if (sc.isStrongBracket && children[i]?.type === 'strong_open'
+      && children[i + 1]?.type === 'text' && children[i + 1].content === label
+      && children[i + 2]?.type === 'strong_close') {
+      children.splice(i, 3)
+    } else if (children[i]?.type === 'text') {
+      const text = children[i].content
+      children[i].content = removeLiteralPrefix(text, text.startsWith(sc.actualCont) ? sc.actualCont : label)
     }
-    if (!Array.isArray(children) || children.length === 0) return
-
-    const labelCore = sc.openBracket + sc.actualName + sc.closeBracket
-    if (children[0]?.type === 'strong_open'
-      && children[1]?.type === 'text'
-      && children[1].content === labelCore
-      && children[2]?.type === 'strong_close') {
-      children.splice(0, 3)
-      for (let i = 0; i < children.length; i++) {
-        const token = children[i]
-        if (token?.type === 'text' && token.content) {
-          token.content = trimLeadingAsciiSpaces(token.content)
-          break
-        }
-      }
-      return
+    if (children[i]?.type === 'text') {
+      children[i].content = trimLeadingAsciiSpaces(children[i].content)
     }
-
-    for (let i = 0; i < children.length; i++) {
-      const token = children[i]
-      if (token?.type !== 'text' || !token.content) continue
-      const original = token.content
-      let stripped = removeLiteralPrefix(original, sc.actualCont)
-      if (stripped === original) {
-        stripped = removeLiteralPrefix(original, labelCore)
-      }
-      if (stripped === original) continue
-      token.content = trimLeadingAsciiSpaces(stripped)
-      break
-    }
-
-    // Cleanup: if stripping emptied a leading strong wrapper, remove it.
-    let strongStartIndex = 0
-    while (strongStartIndex < children.length) {
-      const token = children[strongStartIndex]
-      if (token?.type === 'text' && !token.content) {
-        strongStartIndex++
-        continue
-      }
-      break
-    }
-    if (children[strongStartIndex]?.type === 'strong_open') {
-      let closeIndex = -1
-      let hasVisibleContent = false
-      for (let i = strongStartIndex + 1; i < children.length; i++) {
-        const token = children[i]
-        if (token?.type === 'strong_close') {
-          closeIndex = i
-          break
-        }
-        if (token?.type !== 'text') {
-          hasVisibleContent = true
-          break
-        }
-        if (hasNonWhitespace(token.content)) {
-          hasVisibleContent = true
-          break
-        }
-      }
-      if (!hasVisibleContent && closeIndex !== -1) {
-        children.splice(strongStartIndex, closeIndex - strongStartIndex + 1)
-        while (children[0]?.type === 'text' && !children[0].content) {
-          children.splice(0, 1)
-        }
-        for (let i = 0; i < children.length; i++) {
-          const token = children[i]
-          if (token?.type === 'text' && token.content) {
-            token.content = trimLeadingAsciiSpaces(token.content)
-            break
-          }
-        }
-      }
-    }
+    while (children[i]?.type === 'text' && !children[i].content) i++
+    return children[i]
   }
 
-  // Bracket format regex patterns
-  const semanticsBracketReg = semantics.map((sem, sn) => {
-    const aliasPatterns = semanticAliasPatternLists[sn]
-    const aliasStr = aliasPatterns.length
-      ? '|' + aliasPatterns.join('|')
-      : ''
-    // Match [Semantics] (half-width, space required) or ［Semantics］ (full-width, space optional)
-    const bkPattern = '^(?:(' + strongMark + ')?([\\[])((?:' + sem.name + aliasStr + ')' + SEMANTIC_LABEL_NUMBER_SUFFIX_PATTERN + ')([\\]])\\1?( +)|(' + strongMark + ')?([［])((?:' + sem.name + aliasStr + ')' + SEMANTIC_LABEL_NUMBER_SUFFIX_PATTERN + ')([］])\\6?( *))'
-    return new RegExp(bkPattern, 'i')
-  })
-  const parseBracketMatchedSemantic = (sn, actualMatch) => {
-    // Half-width bracket match: (strongMark)?([[])(semantics)([])(space)
-    if (actualMatch[2]) {
-      return {
-        sn,
-        actualCont: actualMatch[0],
-        actualName: actualMatch[3],
-        isStrongBracket: !!actualMatch[1],
-        openBracket: actualMatch[2],
-        closeBracket: actualMatch[4],
-      }
-    }
-    // Full-width bracket match: (strongMark)?([［])(semantics)([］])(space)
+  const parseBracketMatchedSemantic = (sn, match) => {
+    // The two alternatives use the same five captures.
+    const offset = match[2] ? 0 : 5
     return {
       sn,
-      actualCont: actualMatch[0],
-      actualName: actualMatch[8],
-      isStrongBracket: !!actualMatch[6],
-      openBracket: actualMatch[7],
-      closeBracket: actualMatch[9],
-    }
-  }
-  const matchCache = new Map()
-  const { candidatesByLead, fallback } = semanticLeadCandidates
-  const cacheSet = (key, value) => {
-    if (matchCache.size >= MATCH_CACHE_MAX) {
-      const firstKey = matchCache.keys().next().value
-      matchCache.delete(firstKey)
-    }
-    matchCache.set(key, value)
-  }
-
-  const findBracketSemanticMatch = (state, n) => {
-    const tokens = state.tokens
-    const nextToken = tokens[n+1]
-    if (nextToken?.type !== 'inline') return null
-
-    const content = nextToken?.content
-    if (!content) return null
-    let startIndex = 0
-    const firstCode = content.charCodeAt(0)
-    const secondCode = content.charCodeAt(1)
-    if ((firstCode === CODE_STAR && secondCode === CODE_STAR) || (firstCode === CODE_UNDERSCORE && secondCode === CODE_UNDERSCORE)) {
-      startIndex = 2
-    }
-    const leadCode = content.charCodeAt(startIndex)
-    if (leadCode !== CODE_LEFT_BRACKET && leadCode !== CODE_FULLWIDTH_LEFT_BRACKET) return null
-
-    let matchedSemantic = null
-    const cached = matchCache.get(content)
-    if (cached !== undefined) {
-      if (cached === CACHE_MISS) return null
-      matchedSemantic = cached
-    } else {
-      let sn = 0
-      let actualName = null
-      const labelLead = content[startIndex + 1]
-      const leadKey = labelLead ? labelLead.toLowerCase() : ''
-      let candidates = candidatesByLead.get(leadKey)
-      if (!candidates) {
-        if (fallback.length === 0) {
-          cacheSet(content, CACHE_MISS)
-          return null
-        }
-        candidates = fallback
-      }
-      for (let ci = 0; ci < candidates.length; ci++) {
-        sn = candidates[ci]
-        actualName = content.match(semanticsBracketReg[sn])
-        if(actualName) break
-      }
-      if(!actualName) {
-        cacheSet(content, CACHE_MISS)
-        return null
-      }
-      matchedSemantic = parseBracketMatchedSemantic(sn, actualName)
-      cacheSet(content, matchedSemantic)
-    }
-    return {
-      ...matchedSemantic,
       isBracketFormat: true,
+      actualCont: match[0],
+      actualName: match[offset + 3],
+      isStrongBracket: !!match[offset + 1],
+      openBracket: match[offset + 2],
+      closeBracket: match[offset + 4],
     }
   }
+  const match = createCachedLabelMatcher(semantics.map(sem => sem.bracketReg), semanticLeadCandidates, parseBracketMatchedSemantic)
+  const findBracketSemanticMatch = (nextToken, startIndex) => {
+    // A shortcut reference can have the same raw spelling as a label.
+    // Check the live tokens on cache hits too, since references vary per render.
+    if (nextToken.content.charCodeAt(startIndex) === CODE_LEFT_BRACKET && nextToken.children?.length) {
+      const first = nextToken.children.find(child =>
+        child.type !== 'strong_open' && (child.type !== 'text' || child.content))
+      if (first?.type === 'link_open') return null
+    }
 
-  // Bracket format check function
-  const checkBracketSemanticContainerCore = (state, n, hrType, sc, checked) => {
-    const matchedSemantic = findBracketSemanticMatch(state, n)
-    if (!matchedSemantic) return false
-
-    const rangeEnd = resolveContainerRangeEnd(state.tokens, n, hrType)
-    if (rangeEnd < 0) return false
-    sc.push({
-      range: [n, rangeEnd],
-      continued: checked,
-      ...matchedSemantic,
-    })
-    return true
+    return match(nextToken.content, startIndex + 1)
   }
 
   // Bracket format semantic container setup function
-  const setBracketSemanticContainer = (state, _n, hrType, sc, sci, opt) => {
-    const tokens = state.tokens
-    let nJump = 0
-    let rs = sc.range[0]
-    let re = sc.range[1]
-    const sn = sc.sn
-    const sem = semantics[sn]
-
-    // for continued semantic container.
-    if(sci > 1) {
-      rs += sci - 1
-      re += sci - 1
-    }
-    const { startMap, endMap } = resolveContainerMaps(tokens, rs, re, hrType)
-    const nt = tokens[rs+1]
+  const setBracketSemanticContainer = (state, hrType, sc, sci, opt, edits) => {
+    const sem = semantics[sc.sn]
+    const { inline: nt, hideLabel, labelText } = wrapContainer(state, sem, sc, hrType, sci, opt, edits)
     const ntChildren = nt.children
-    const startToken = tokens[rs]
-    const defaultHideLabel = sem.hideLabel || !!opt?.scHideSet?.has(sem.name)
-    const labelControl = opt?.labelControl
-      ? resolveLabelControl(startToken, nt, undefined, !!opt?.labelControlInlineFallback)
-      : null
-    const hideLabel = labelControl ? !!labelControl.hide : defaultHideLabel
-    const labelText = labelControl && !labelControl.hide ? labelControl.value : sc.actualName
-    const bracketLabelJointMode = opt?.bracketLabelJointMode === BRACKET_LABEL_JOINT_REMOVE
-      ? BRACKET_LABEL_JOINT_REMOVE
-      : (opt?.bracketLabelJointMode === BRACKET_LABEL_JOINT_AUTO ? BRACKET_LABEL_JOINT_AUTO : BRACKET_LABEL_JOINT_KEEP)
-    // Inline child tokens normally do not carry map; paragraph/inline token maps remain the sync anchor.
+    const bracketLabelJointMode = opt?.bracketLabelJointMode
+    const bodyStart = stripBracketLabelPrefix(nt, ntChildren, sc)
+    if (hideLabel) return
 
-    const sToken = createContainerStartToken(
-      state,
-      sem,
-      hideLabel,
-      sc.actualName,
-      startMap
-    )
-    tokens.splice(rs, 0, sToken)
-
-    const eToken = createContainerEndToken(state, sem, endMap)
-
-    if(sci !== -1) {
-      tokens.splice(re+1, 1, eToken)
-      if (!sc.continued) {
-        tokens.splice(rs-1, 1)
-      }
-    } else {
-      tokens.splice(re+1, 0, eToken)
+    const keepBrackets = bracketLabelJointMode !== BRACKET_LABEL_JOINT_REMOVE && bracketLabelJointMode !== BRACKET_LABEL_JOINT_AUTO
+    const { joint, spacer } = keepBrackets
+      ? { joint: '', spacer: sc.openBracket === '[' ? ' ' : '' }
+      : resolveAutoJointLabelStyle(labelText, bracketLabelJointMode === BRACKET_LABEL_JOINT_AUTO)
+    const labelTokens = keepBrackets
+      ? createBracketWrappedLabelTokens(state, sc.isStrongBracket, sem.labelClass, sem.labelJointClass,
+        sc.openBracket, labelText, sc.closeBracket)
+      : createWrappedLabelTokens(state, sc.isStrongBracket, sem.labelClass, labelText, sem.labelJointClass, joint)
+    if (spacer && bodyStart && bodyStart.type !== 'softbreak' && bodyStart.type !== 'hardbreak') {
+      labelTokens.push(createTextToken(state, spacer))
     }
-
-    if (labelControl || hideLabel) {
-      stripBracketLabelPrefix(nt, ntChildren, sc)
-      if (hideLabel) return nJump
-
-      if (bracketLabelJointMode === BRACKET_LABEL_JOINT_KEEP) {
-        prependBracketLabelTokens(state, sem, ntChildren, labelText, sc, sc.isStrongBracket, 'ensure')
-      } else {
-        prependPlainLabelTokens(state, sem, ntChildren, labelText, sc.isStrongBracket, bracketLabelJointMode)
-      }
-      nJump += 3
-      return nJump
-    }
-
-    if (bracketLabelJointMode !== BRACKET_LABEL_JOINT_KEEP) {
-      stripBracketLabelPrefix(nt, ntChildren, sc)
-      prependPlainLabelTokens(state, sem, ntChildren, sc.actualName, sc.isStrongBracket, bracketLabelJointMode)
-      nJump += 3
-      return nJump
-    }
-
-    if (sc.isStrongBracket) {
-      const bodyStartIndex = prependBracketLabelTokens(state, sem, ntChildren, sc.actualName, sc, true, 'force')
-
-      for (let i = bodyStartIndex; i < ntChildren.length - 2; i++) {
-        if (ntChildren[i] && ntChildren[i].type === 'strong_open'
-          && ntChildren[i + 2] && ntChildren[i + 2].type === 'strong_close'
-          && ntChildren[i + 1] && ntChildren[i + 1].content) {
-          
-          const strongContent = ntChildren[i + 1].content
-          const originalLabel = sc.openBracket === '['
-            ? '[' + sc.actualName + ']'
-            : '［' + sc.actualName + '］'
-          
-          if (strongContent === originalLabel) {
-            ntChildren.splice(i, 3)
-            if (ntChildren[i] && ntChildren[i].type === 'text' && ntChildren[i-1] && ntChildren[i-1].type === 'text') {
-              ntChildren[i-1].content += ntChildren[i].content
-              ntChildren.splice(i, 1)
-            }
-            if (ntChildren[i] && ntChildren[i].type === 'text' && ntChildren[i].content === '') {
-              ntChildren.splice(i, 1)
-            }
-            break
-          }
-        }
-      }
-
-      for (let i = bodyStartIndex; i < ntChildren.length; i++) {
-        if (ntChildren[i] && ntChildren[i].type === 'text' && ntChildren[i].content) {
-          ntChildren[i].content = trimLeadingAsciiSpaces(ntChildren[i].content)
-          break
-        }
-      }
-    } else {
-      const bodyStartIndex = prependBracketLabelTokens(state, sem, ntChildren, sc.actualName, sc, false, 'force')
-
-      for (let i = bodyStartIndex; i < ntChildren.length; i++) {
-        if (ntChildren[i] && ntChildren[i].type === 'text' && ntChildren[i].content) {
-          ntChildren[i].content = removeLiteralPrefix(ntChildren[i].content, sc.actualCont)
-          break
-        }
-      }
-
-      nt.content = removeLiteralPrefix(nt.content, sc.actualCont)
-
-      for (let i = bodyStartIndex; i < ntChildren.length - 2; i++) {
-        if (ntChildren[i] && ntChildren[i].type === 'strong_open'
-          && ntChildren[i + 2] && ntChildren[i + 2].type === 'strong_close'
-          && ntChildren[i + 1] && ntChildren[i + 1].content) {
-          
-          const strongContent = ntChildren[i + 1].content
-          const originalLabel = sc.openBracket === '['
-            ? '[' + sc.actualName + ']'
-            : '［' + sc.actualName + '］'
-          
-          if (strongContent === originalLabel) {
-            ntChildren.splice(i, 3)
-            if (ntChildren[i] && ntChildren[i].type === 'text' && ntChildren[i].content === ' ') {
-              if (ntChildren[i - 1] && ntChildren[i - 1].type === 'text' && ntChildren[i - 1].content.endsWith(' ')) {
-                ntChildren.splice(i, 1)
-              }
-            }
-            if (ntChildren[i] && ntChildren[i].type === 'text' && ntChildren[i].content === '') {
-              ntChildren.splice(i, 1)
-            }
-            break
-          }
-        }
-      }
-    }
-    nJump += 3
-
-    return nJump
+    ntChildren.splice(0, 0, ...labelTokens)
   }
 
-  return { checkBracketSemanticContainerCore, setBracketSemanticContainer, findBracketSemanticMatch }
+  return { setBracketSemanticContainer, findBracketSemanticMatch }
 }
 
 export { createBracketFormat }

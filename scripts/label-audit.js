@@ -1,10 +1,7 @@
 import fs from 'fs'
 import path from 'path'
 import { buildSemantics } from '../src/semantics.js'
-import {
-  buildExactSemanticLabelRegexes,
-  buildSemanticAliasPatternLists,
-} from '../src/semantic-alias.js'
+import { buildExactSemanticLabelRegexes } from '../src/semantic-alias.js'
 
 const STRICT = process.argv.includes('--strict')
 const ROOT = process.cwd()
@@ -264,10 +261,7 @@ const loadSemantics = () => {
   }
 
   const runtimeSemantics = buildSemantics(['ja'])
-  const semanticLabelRegexes = buildExactSemanticLabelRegexes(
-    runtimeSemantics,
-    buildSemanticAliasPatternLists(runtimeSemantics)
-  )
+  const semanticLabelRegexes = buildExactSemanticLabelRegexes(runtimeSemantics)
   const resolveAliasOwner = (alias) => {
     const token = String(alias || '').trim().toLowerCase()
     if (!token) return ''

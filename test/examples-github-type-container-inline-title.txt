@@ -25,8 +25,7 @@
 [HTML]
 <section class="sc-caution" role="doc-notice">
 <p><strong class="sc-caution-label"><span class="sc-caution-label-joint">[</span>CAUTION<span class="sc-caution-label-joint">]</span></strong></p>
-<pre><code>
-code block
+<pre><code>code block
 </code></pre>
 </section>
 

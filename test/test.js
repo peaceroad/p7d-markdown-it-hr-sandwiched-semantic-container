@@ -2,7 +2,8 @@ import assert from 'assert'
 import fs from 'fs'
 import path from 'path'
 import mdit from 'markdown-it'
-import mditAttrs from 'markdown-it-attrs'
+import upstreamAttrs from 'markdown-it-attrs'
+import peaceroadAttrs from '@peaceroad/markdown-it-attrs'
 import mditFrontMatter from 'markdown-it-front-matter'
 import mditSemanticContainer from '../index.js'
 import mditCjkBreaks from '@peaceroad/markdown-it-cjk-breaks-mod'
@@ -13,7 +14,14 @@ import { resolveLabelControl } from '../src/label-control.js'
 import { buildSemanticLeadCandidates } from '../src/semantic-lead.js'
 import { buildSemantics } from '../src/semantics.js'
 import { runSemanticCatalogTests } from './semantic-catalog.test.js'
+import { runAttrsIntegration } from './attrs-integration.test.js'
+import { runRendererFenceIntegration } from './renderer-fence.test.js'
 
+
+const attrsHost = process.argv[2] ?? 'upstream'
+assert.ok(['upstream', 'peaceroad'].includes(attrsHost), 'Unknown attrs host: ' + attrsHost)
+const mditAttrs = attrsHost === 'peaceroad' ? peaceroadAttrs : upstreamAttrs
+console.log('Testing attrs host:', attrsHost)
 
 const md = mdit().use(mditSemanticContainer).use(mditFootnoteHere)
 const mdJa = mdit().use(mditStrongJa).use(mditFootnoteHere).use(mditSemanticContainer)
@@ -499,6 +507,25 @@ pass = runDirectTest('frontmatter sc.titlepage wraps first h1 to next h2 without
   assert.strictEqual(html, expected)
 })
 
+pass = runDirectTest('frontmatter titlepage skips headings owned by nested containers', pass, () => {
+  for (const headingSectionContainer of [false, true]) {
+    const parser = mdit().use(mditSemanticContainer, { headingSectionContainer, githubTypeContainer: true })
+    const env = { frontmatter: { 'sc.titlepage': true } }
+    const render = body => {
+      const markdown = '# Chapter 1. Title\n\n' + body + '\n\nMore\n\n## End'
+      const tokens = parser.parse(markdown, env)
+      const html = parser.renderer.render(tokens, parser.options, env)
+      assert.ok(html.startsWith('<div class="sc-chapter-titlepage">\n'))
+      assert.ok(html.endsWith('<p>More</p>\n</div>\n<h2>End</h2>\n'))
+      return tokens.filter(t => t.type === 'html_block').map(t => t.map)
+    }
+    assert.deepStrictEqual(render('---\n\n## Note: nested\n\ninside\n\n---'),
+      [[0, 1], [2, 3], [8, 9], [10, 11]])
+    assert.deepStrictEqual(render('> [!TIP]\n> ## Inside\n> text'),
+      [[0, 1], [2, 5], [4, 5], [6, 7]])
+  }
+})
+
 pass = runDirectTest('frontmatter sc.titlepage and nested sc.titlepage are accepted', pass, () => {
   const markdown = '# 第1章 はじめに\n\nLead.\n\n## 1.1\n'
   assert.strictEqual(md.render(markdown, { frontmatter: { 'sc.titlepage': true } }).startsWith('<div class="sc-chapter-titlepage">'), true)
@@ -634,7 +661,6 @@ pass = runDirectTest('labelControl works without markdown-it-attrs (github)', pa
   const html = mdLabelControlGitHubNoAttrs.render(markdown)
   const expected = '<section class="sc-note">\n'
     + '<p><strong class="sc-note-label">通知</strong></p>\n'
-    + '<p></p>\n'
     + '<p>Body.</p>\n'
     + '</section>\n'
   assert.strictEqual(html, expected)
@@ -713,6 +739,59 @@ pass = runDirectTest('sc alias github', pass, () => {
     + '<p>本文。</p>\n'
     + '</section>\n'
   assert.strictEqual(html, expected)
+})
+
+pass = runDirectTest('runtime and built-in GitHub labels work together in either order', pass, () => {
+  for (const requireHrAtOneParagraph of [false, true]) {
+    const parser = mdit().use(mditSemanticContainer, { githubTypeContainer: true, requireHrAtOneParagraph })
+    const env = { semanticContainerSc: { note: 'Board' } }
+    const builtin = '> [!TIP]\n> Other'
+    const custom = '> [!Board]\n> Body'
+    const unknown = '> [!Unregistered]\n> Plain'
+    const tip = parser.render(builtin)
+    const note = parser.render(custom, env)
+    const plain = mdit().render(unknown)
+    assert.ok(note.startsWith('<section class="sc-note">\n'))
+    assert.strictEqual(parser.render([builtin, custom, unknown].join('\n\n'), env), tip + note + plain)
+    assert.deepStrictEqual([...env.semanticContainerGitHubCandidateLineSet], [0, 3])
+    assert.strictEqual(parser.render([custom, builtin].join('\n\n'), env), note + tip)
+    assert.strictEqual(parser.render('> > [!Board]\n> > Body', env),
+      '<blockquote>\n' + note + '</blockquote>\n')
+    assert.strictEqual(parser.render(custom), mdit().render(custom))
+  }
+})
+
+pass = runDirectTest('GitHub markers must be intact, paired and on the first quote line', pass, () => {
+  const parser = mdit().use(mditSemanticContainer, { githubTypeContainer: true })
+  const plain = mdit()
+  const valid = '> [!TIP]\n> body'
+  const alert = parser.render(valid)
+  for (const source of [
+    '> [!TIP］\n> body', '> ［！TIP]\n> body',
+    '> ## Heading\n> [!TIP]\n> body',
+    '> [!REF]: /url\n> [!TIP]\n> body',
+    '> [!NOTE]\n> ===\n> [!TIP]\n> body',
+    valid + '\n\n[!TIP]: /link',
+  ]) {
+    const env = {}
+    assert.strictEqual(parser.render(source, env), plain.render(source))
+    assert.strictEqual(env.semanticContainerGitHubCandidateLineSet.size, 0)
+  }
+  assert.strictEqual(parser.render(valid), alert)
+  assert.ok(parser.render('> [!TIP] [!TIP]\n> body').includes('<p>[!TIP]\nbody</p>'))
+})
+
+pass = runDirectTest('runtime alias cache preserves alternative order and literal separators', pass, () => {
+  const parser = mdit().use(mditSemanticContainer)
+  const render = (src, aliases) => parser.render(src, { semanticContainerSc: { note: aliases } })
+  const source = 'Outer: Inner: body'
+  const aliases = ['Outer', 'Outer: Inner']
+  const first = render(source, aliases)
+  assert.ok(first.includes('class="sc-note-label">Outer<span'))
+  assert.ok(render(source, aliases.toReversed()).includes('class="sc-note-label">Outer: Inner<span'))
+  assert.strictEqual(render(source, aliases), first)
+  assert.ok(render('A: message', ['A', 'BBB']).includes('sc-note'))
+  assert.strictEqual(render('A: message', ['A\u0001BBB']), '<p>A: message</p>\n')
 })
 
 pass = runDirectTest('sc hide bracket', pass, () => {
@@ -1030,6 +1109,103 @@ pass = runDirectTest('nested hr candidate groups keep enclosing github ranges af
   assert.strictEqual(html, expected)
 })
 
+pass = runDirectTest('hidden labels never reclassify the rest of the same paragraph or heading', pass, () => {
+  const parser = mdit().use(mditAttrs).use(mditSemanticContainer, {
+    allowBracketJoint: true, headingSectionContainer: true, labelControl: true,
+  })
+  for (const lead of ['Lead. ', '[Lead] ']) {
+    assert.strictEqual(parser.render(lead + 'Note: hello\n\nNext'),
+      '<div class="sc-lead">\n<p>Note: hello</p>\n</div>\n<p>Next</p>\n')
+    assert.strictEqual(parser.render('## ' + lead + 'Note: title\n\nText\n\n## Next'),
+      '<div class="sc-lead">\n<h2>Note: title</h2>\n<p>Text</p>\n</div>\n<h2>Next</h2>\n')
+  }
+  assert.strictEqual(parser.render('Note: [Tip] text {label=""}\n\nNext'),
+    '<section class="sc-note" aria-label="Note">\n<p>[Tip] text</p>\n</section>\n<p>Next</p>\n')
+})
+
+pass = runDirectTest('semantic headings stay inside their parent and close from the inside out', pass, () => {
+  const parser = mdit().use(mditAttrs).use(mditSemanticContainer, {
+    headingSectionContainer: true, allowBracketJoint: true, githubTypeContainer: true,
+    githubTypeInlineLabel: true, githubTypeInlineLabelHeadingMixin: true,
+  })
+  const nested = '## Note: outer\n\n### [Tip] sub\n\n#### Lead. child\n\nText'
+  for (const tail of ['', '\n\n## Next']) {
+    const html = parser.render(nested + tail)
+    assert.ok(html.endsWith('<h4>child</h4>\n<p>Text</p>\n</div>\n</aside>\n</section>\n'
+      + (tail ? '<h2>Next</h2>\n' : '')))
+  }
+
+  const wrapped = '---\n\n## Note: Outer\n\n### Tip: sub\n\nText\n\n---\n\nOutside'
+  const tokens = parser.parse(wrapped, {})
+  assert.ok(parser.renderer.render(tokens, parser.options, {}).endsWith(
+    '<p>Text</p>\n</aside>\n</section>\n<p>Outside</p>\n'))
+  assert.deepStrictEqual(tokens.filter(t => t.type === 'html_block').map(t => t.map),
+    [[0, 1], [4, 5], [6, 7], [8, 9]])
+
+  const child = parser.render('## Note: outer\n\n---\n\n## Tip: inner\n\n---\n\nMore\n\n## End')
+  assert.ok(child.endsWith('</aside>\n<p>More</p>\n</section>\n<h2>End</h2>\n'))
+  // A leaked close between an unmatched rule and its heading used to
+  // turn the latter into an unrelated standalone section.
+  const prefix = '___\n\n[Tip] inline\n\n## Warning: inner\n\n___\n\nNext\n\n'
+  const tail = '---\n\n## Note: Head {label=""}\n\n***\n\nOther'
+  assert.strictEqual(parser.render(prefix + tail), parser.render(prefix) + parser.render(tail))
+  const mixed = parser.render('> [!NOTE]\n> ## Tip: title {#h}\n> text\n\nOutside')
+  assert.match(mixed, /<h2 id="h"><strong class="sc-note-label">.*<\/strong> Tip: title<\/h2>/)
+  assert.ok(!mixed.includes('sc-tip'))
+})
+
+pass = runDirectTest('mixed block edits keep source maps, siblings and the original token array', pass, () => {
+  const parser = mdit().use(mditAttrs).use(mditSemanticContainer, {
+    githubTypeContainer: true, allowBracketJoint: true, labelControl: true,
+  })
+  const markdown = [
+    '---', 'Note: outer',
+    '> [!TIP]\n> before\n>\n> > [!WARNING]\n> > ## Inside {.inner label=""}\n> > text\n>\n> after',
+    '---', '[Note] second', '---', 'Separator',
+    'Note: one', '[Note] two',
+    '> [!TIP]\n> ## Last {label=""}\n> final',
+    'Outside',
+  ].join('\n\n') + '\n\n'
+  let original
+  parser.core.ruler.before('semantic_container', 'capture_blocks', state => {
+    original = state.tokens
+  })
+  const tokens = parser.parse(markdown, {})
+  assert.strictEqual(tokens, original)
+  assert.deepStrictEqual(tokens.filter(t => t.type === 'html_block').map(t => t.map), [
+    [0, 1], [4, 12], [7, 10], [9, 10], [11, 12], [13, 14],
+    [13, 14], [17, 18], [21, 22], [21, 22], [23, 24], [23, 24], [25, 28], [27, 28],
+  ])
+  const html = parser.renderer.render(tokens, parser.options, {})
+  assert.ok(html.includes('<p>before</p>\n<section class="sc-warning" role="doc-notice" aria-label="WARNING">\n'
+    + '<h2 class="inner">Inside</h2>\n<p>text</p>\n</section>\n<p>after</p>\n</aside>\n</section>\n'))
+  assert.ok(html.endsWith('<h2>Last</h2>\n<p>final</p>\n</aside>\n<p>Outside</p>\n'))
+  assert.strictEqual(parser.render(markdown.repeat(32)), html.repeat(32))
+})
+
+pass = runDirectTest('dense containers avoid repeated splices of the document array', pass, () => {
+  const parser = mdit().use(mditSemanticContainer, {
+    githubTypeContainer: true, allowBracketJoint: true, headingSectionContainer: true,
+  })
+  const unit = '---\n\nNote: one\n\n---\n\n[Tip] two\n\n---\n\n'
+    + '> [!NOTE]\n> body\n\nNote: three\n\n[Note] four\n\n> [!TIP]\n> ## Heading\n\nEnd\n\n'
+    + '## Note: outer\n\n### [Tip] inner\n\nLead. child\n\n## Warning: next\n\nTail\n\n## End\n\n'
+  const expected = parser.render(unit)
+  assert.ok(expected.includes('<p>child</p>\n</div>\n</aside>\n</section>\n<section class="sc-warning"'))
+  let splices = 0
+  parser.core.ruler.before('semantic_container', 'count_block_splices', state => {
+    // Instrument only this render's block array. Inline tokens are independent.
+    Object.defineProperty(state.tokens, 'splice', {
+      value(...args) {
+        splices++
+        return Array.prototype.splice.apply(this, args)
+      },
+    })
+  })
+  assert.strictEqual(parser.render(unit.repeat(64)), expected.repeat(64))
+  assert.strictEqual(splices, 0)
+})
+
 pass = runDirectTest('semantic core rule is after text_join and after curly_attributes when attrs is used', pass, () => {
   const mdOrder = mdit().use(mditAttrs).use(mditSemanticContainer)
   const names = mdOrder.core.ruler.__rules__.map((rule) => rule.name)
@@ -1249,6 +1425,9 @@ pass = runDirectTest('github container html_block maps are present', pass, () =>
   assert.strictEqual(open.map[0] <= open.map[1], true)
   assert.strictEqual(close.map[0] <= close.map[1], true)
 })
+
+pass = runDirectTest('attrs integration: ' + attrsHost, pass, () => runAttrsIntegration(mditAttrs))
+pass = runDirectTest('renderer-fence integration: ' + attrsHost, pass, () => runRendererFenceIntegration(mditAttrs))
 
 if (pass) {
   console.log('Passed all test.')

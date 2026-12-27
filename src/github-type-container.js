@@ -1,32 +1,21 @@
-import { buildSemanticLeadCandidates } from './semantic-lead.js'
-import { buildSemanticAliasPatternLists } from './semantic-alias.js'
+import { createCachedLabelMatcher } from './semantic-alias.js'
 import { resolveLabelControl } from './label-control.js'
-import { resolveContainerMaps, createContainerStartToken, createContainerEndToken } from './container-token.js'
+import { resolveContainerMaps, createContainerTokens } from './container-token.js'
 import { resolveAutoJointLabelStyle } from './label-style.js'
 import { createTextToken, createWrappedLabelTokens, createBracketWrappedLabelTokens } from './label-token-builder.js'
 
-const createGitHubTypeContainer = (
-  semantics,
-  semanticLeadCandidates = buildSemanticLeadCandidates(semantics),
-  semanticAliasPatternLists = buildSemanticAliasPatternLists(semantics)
-) => {
-  const MATCH_CACHE_MAX = 128
-  const CACHE_MISS = 0
+const createGitHubTypeContainer = (semantics, semanticLeadCandidates) => {
   const CODE_TAB = 9
   const CODE_LF = 10
   const CODE_VTAB = 11
   const CODE_FF = 12
   const CODE_CR = 13
   const CODE_SPACE = 32
-  const CODE_RIGHT_BRACKET = 93
   const CODE_LEFT_BRACKET = 91
   const CODE_BANG = 33
   const CODE_FULLWIDTH_SPACE = 12288
   const CODE_FULLWIDTH_LEFT_BRACKET = 65339
-  const CODE_FULLWIDTH_RIGHT_BRACKET = 65341
   const CODE_FULLWIDTH_BANG = 65281
-  const INLINE_LABEL_JOINT_NONE = 'none'
-  const INLINE_LABEL_JOINT_AUTO = 'auto'
   const isTrimWhitespaceCode = (code) => (
     code === CODE_SPACE
     || code === CODE_TAB
@@ -61,61 +50,7 @@ const createGitHubTypeContainer = (
     }
     return false
   }
-  const normalizeInlineLabelJointMode = (mode) => mode === INLINE_LABEL_JOINT_AUTO ? INLINE_LABEL_JOINT_AUTO : INLINE_LABEL_JOINT_NONE
-  const resolveCustomLabelStyle = (labelText, inlineLabelJointMode) => {
-    return resolveAutoJointLabelStyle(labelText, inlineLabelJointMode === INLINE_LABEL_JOINT_AUTO)
-  }
-  const stripAlertMarkerPrefix = (value) => {
-    if (!value) return value
-    value = trimLeadingMarkerWhitespace(value)
-
-    const firstCode = value.charCodeAt(0)
-    const secondCode = value.charCodeAt(1)
-    let closeCode = 0
-    let scanFrom = -1
-
-    if (firstCode === CODE_LEFT_BRACKET && secondCode === CODE_BANG) {
-      closeCode = CODE_RIGHT_BRACKET
-      scanFrom = 2
-    } else if (firstCode === CODE_FULLWIDTH_LEFT_BRACKET
-      && (secondCode === CODE_BANG || secondCode === CODE_FULLWIDTH_BANG)) {
-      closeCode = CODE_FULLWIDTH_RIGHT_BRACKET
-      scanFrom = 2
-    } else {
-      return value
-    }
-
-    let closeIndex = -1
-    for (let i = scanFrom; i < value.length; i++) {
-      if (value.charCodeAt(i) === closeCode) {
-        closeIndex = i
-        break
-      }
-    }
-    if (closeIndex === -1) return value
-
-    return trimLeadingWhitespace(value.slice(closeIndex + 1))
-  }
-  const semanticsGitHubAlertsReg = semantics.map((sem, sn) => {
-    const aliasPatterns = semanticAliasPatternLists[sn]
-    const aliasStr = aliasPatterns.length
-      ? '|' + aliasPatterns.join('|')
-      : ''
-    // Supports ASCII [!TYPE] and full-width ［!TYPE］ / ［！TYPE］
-    const ghPattern = '^(?:\\[!|［[!！])(' + sem.name + aliasStr + ')(?:\\]|］)'
-    return new RegExp(ghPattern, 'i')
-  })
-
-  const matchCache = new Map()
-  const { candidatesByLead, fallback } = semanticLeadCandidates
-  const cacheSet = (key, value) => {
-    if (matchCache.size >= MATCH_CACHE_MAX) {
-      const firstKey = matchCache.keys().next().value
-      matchCache.delete(firstKey)
-    }
-    matchCache.set(key, value)
-  }
-
+  const stripMarker = (value, marker) => trimLeadingWhitespace(trimLeadingMarkerWhitespace(value).slice(marker.length))
   const hasAlertPrefix = (content) => {
     if (!content) return false
     const firstCode = content.charCodeAt(0)
@@ -127,72 +62,19 @@ const createGitHubTypeContainer = (
     return false
   }
   const parseGitHubSemanticMatch = (sn, semanticMatch) => {
-    const isFullWidth = semanticMatch[0].charCodeAt(0) === CODE_FULLWIDTH_LEFT_BRACKET
+    const marker = semanticMatch[0]
+    const isFullWidth = marker.charCodeAt(0) === CODE_FULLWIDTH_LEFT_BRACKET
+    const closeBracket = isFullWidth ? '］' : ']'
+    if (!marker.endsWith(closeBracket)) return null
     return {
       sn,
+      marker,
       actualName: semanticMatch[1],
       openBracket: isFullWidth ? '［' : '[',
-      closeBracket: isFullWidth ? '］' : ']',
+      closeBracket,
     }
   }
-
-  const findGitHubSemanticMatch = (content) => {
-    content = trimLeadingMarkerWhitespace(content)
-    if (!content || !hasAlertPrefix(content)) return null
-    const cached = matchCache.get(content)
-    if (cached !== undefined) {
-      return cached === CACHE_MISS ? null : cached
-    }
-
-    let semanticMatch = null
-    const semanticLead = content[2]
-    const leadKey = semanticLead ? semanticLead.toLowerCase() : ''
-    let candidates = candidatesByLead.get(leadKey)
-    if (!candidates) {
-      if (fallback.length === 0) {
-        cacheSet(content, CACHE_MISS)
-        return null
-      }
-      candidates = fallback
-    }
-    for (let ci = 0; ci < candidates.length; ci++) {
-      const sn = candidates[ci]
-      semanticMatch = content.match(semanticsGitHubAlertsReg[sn])
-      if (!semanticMatch) continue
-      const result = parseGitHubSemanticMatch(sn, semanticMatch)
-      cacheSet(content, result)
-      return result
-    }
-    cacheSet(content, CACHE_MISS)
-    return null
-  }
-
-  const collectFenceTokenIndex = (token, index, fenceTokenIndexes) => {
-    if (token?.type === 'fence' || token?.type === 'code_block') {
-      fenceTokenIndexes.push(index)
-    }
-  }
-
-  const ensureLeadingFenceNewline = (token) => {
-    if ((token?.type === 'fence' || token?.type === 'code_block')
-      && token.content && token.content.charCodeAt(0) !== CODE_LF) {
-      token.content = '\n' + token.content
-    }
-  }
-
-  const hasInlineContent = (inlineToken, children) => {
-    if (hasNonWhitespace(inlineToken?.content)) return true
-    if (!Array.isArray(children) || children.length === 0) return false
-    for (let i = 0; i < children.length; i++) {
-      const child = children[i]
-      if (!child) continue
-      if (child.type === 'text' && hasNonWhitespace(child.content)) return true
-      if (child.type === 'code_inline' && hasNonWhitespace(child.content)) return true
-      if (child.type === 'html_inline' && hasNonWhitespace(child.content)) return true
-      if (child.type === 'image') return true
-    }
-    return false
-  }
+  const match = createCachedLabelMatcher(semantics.map(sem => sem.githubReg), semanticLeadCandidates, parseGitHubSemanticMatch)
 
   const trimLeadingBreaks = (children) => {
     if (!Array.isArray(children) || children.length === 0) return
@@ -220,7 +102,7 @@ const createGitHubTypeContainer = (
   const cloneMap = (map) => map ? [map[0], map[1]] : null
   const buildGitHubLabelChildren = (state, sem, sc, labelText, labelControl, inlineLabelJointMode) => {
     if (labelControl) {
-      const { joint, spacer } = resolveCustomLabelStyle(labelText, inlineLabelJointMode)
+      const { joint, spacer } = resolveAutoJointLabelStyle(labelText, inlineLabelJointMode === 'auto')
       return {
         children: createWrappedLabelTokens(
           state,
@@ -248,243 +130,118 @@ const createGitHubTypeContainer = (
     }
   }
   const prependInlineLabelWithSpacer = (state, children, labelChildren, spacerText) => {
+    const firstContent = children[0]
+    if (spacerText && firstContent) {
+      if (firstContent.type === 'text') {
+        const code = firstContent.content.charCodeAt(0)
+        if (code !== CODE_SPACE && code !== CODE_FULLWIDTH_SPACE) {
+          firstContent.content = spacerText + firstContent.content
+        }
+      } else {
+        labelChildren.push(createTextToken(state, spacerText))
+      }
+    }
     children.splice(0, 0, ...labelChildren)
-    if (!spacerText) return
-    const firstContentIndex = labelChildren.length
-    if (children.length <= firstContentIndex) return
-    const firstContent = children[firstContentIndex]
-    if (firstContent?.type === 'text') {
-      const code0 = firstContent.content ? firstContent.content.charCodeAt(0) : 0
-      if (code0 !== CODE_SPACE && code0 !== CODE_FULLWIDTH_SPACE) {
-        firstContent.content = spacerText + firstContent.content
-      }
-      return
-    }
-    const spacer = createTextToken(state, spacerText)
-    children.splice(firstContentIndex, 0, spacer)
   }
-  const findHeadingAfter = (tokens, start, end) => {
-    for (let i = start; i <= end - 2; i++) {
-      if (tokens[i]?.type !== 'heading_open') continue
-      if (tokens[i + 1]?.type !== 'inline') continue
-      if (tokens[i + 2]?.type !== 'heading_close') continue
-      return {
-        openIndex: i,
-        inlineIndex: i + 1,
-      }
-    }
-    return null
+  const matchMarkerParagraph = (inline) => {
+    const first = inline.children?.[0]
+    if (first?.type !== 'text') return null
+    const content = trimLeadingMarkerWhitespace(inline.content)
+    if (!hasAlertPrefix(content)) return null
+    const semantic = match(content, 2)
+    // Only strip a marker still present as text in this render. A shortcut
+    // link or formatting can split the raw spelling into other tokens.
+    return semantic && trimLeadingMarkerWhitespace(first.content).startsWith(semantic.marker) ? semantic : null
   }
-  const checkGitHubAlertsCore = (state, n, _hrType, sc, _checked) => {
+  const checkGitHubAlertsCore = (state, n, sc) => {
     const tokens = state.tokens
-    const tokensLength = tokens.length
-    const currentToken = tokens[n]
-
-    if (currentToken.type !== 'blockquote_open') return false
-
-    // Fast path: marker paragraph is usually the first child block.
-    const firstParagraphOpen = tokens[n + 1]
-    const firstParagraphInline = tokens[n + 2]
-    if (firstParagraphOpen?.type === 'paragraph_open' && firstParagraphInline?.type === 'inline') {
-      const semantic = findGitHubSemanticMatch(firstParagraphInline.content)
-      if (!semantic) return false
-
-      let depth = 0
-      const fenceTokenIndexes = []
-      for (let i = n; i < tokensLength; i++) {
-        const token = tokens[i]
-        collectFenceTokenIndex(token, i, fenceTokenIndexes)
-        if (token.type === 'blockquote_open') {
-          depth++
-        } else if (token.type === 'blockquote_close') {
-          depth--
-          if (depth === 0) {
-            sc.push({
-              range: [n, i],
-              sn: semantic.sn,
-              actualName: semantic.actualName,
-              openBracket: semantic.openBracket,
-              closeBracket: semantic.closeBracket,
-              paragraphOpenIndex: n + 1,
-              paragraphInlineIndex: n + 2,
-              paragraphCloseIndex: n + 3,
-              fenceTokenIndexes,
-              isGitHubAlert: true
-            })
-            return true
-          }
-        }
-      }
-      return false
+    // Usually the marker is the first child. Never borrow a paragraph
+    // from another quote while skipping non-paragraph tokens.
+    let paragraphOpenIndex = n + 1
+    while (paragraphOpenIndex < tokens.length && tokens[paragraphOpenIndex].type !== 'paragraph_open') {
+      const type = tokens[paragraphOpenIndex].type
+      if (type === 'blockquote_open' || type === 'blockquote_close') return false
+      paragraphOpenIndex++
     }
+    const inline = tokens[paragraphOpenIndex + 1]
+    if (inline?.type !== 'inline' || tokens[paragraphOpenIndex + 2]?.type !== 'paragraph_close') return false
+    // A reference definition can disappear, or a setext heading can take
+    // the first line. A later paragraph cannot supply the quote's marker.
+    const markerLine = tokens[paragraphOpenIndex].map?.[0] ?? inline.map?.[0]
+    if (Number.isInteger(markerLine) && markerLine !== tokens[n].map[0]) return false
+    const semantic = matchMarkerParagraph(inline)
+    if (!semantic) return false
 
-    // Fallback: keep nested-depth-safe scan for uncommon structures.
-    let depth = 0
-    let semantic = null
-    let hasParagraphMarker = false
-    let markerParagraphOpenIndex = -1
-    let markerParagraphInlineIndex = -1
-    let markerParagraphCloseIndex = -1
-    const fenceTokenIndexes = []
-    for (let i = n; i < tokensLength; i++) {
-      const token = tokens[i]
-      collectFenceTokenIndex(token, i, fenceTokenIndexes)
-      if (token.type === 'blockquote_open') {
-        depth++
-        continue
-      }
-      if (!hasParagraphMarker) {
-        if (depth === 1 && token.type === 'paragraph_open') {
-          const paragraphToken = tokens[i + 1]
-          if (!paragraphToken || paragraphToken.type !== 'inline') return false
-          semantic = findGitHubSemanticMatch(paragraphToken.content)
-          if (!semantic) return false
-          markerParagraphOpenIndex = i
-          markerParagraphInlineIndex = i + 1
-          markerParagraphCloseIndex = i + 2
-          hasParagraphMarker = true
-        } else if (token.type === 'blockquote_close') {
-          return false
-        }
-      }
-      if (token.type === 'blockquote_close') {
-        depth--
-        if (depth === 0) {
-          if (!semantic) return false
-          sc.push({
-            range: [n, i],
-            sn: semantic.sn,
-            actualName: semantic.actualName,
-            openBracket: semantic.openBracket,
-            closeBracket: semantic.closeBracket,
-            paragraphOpenIndex: markerParagraphOpenIndex,
-            paragraphInlineIndex: markerParagraphInlineIndex,
-            paragraphCloseIndex: markerParagraphCloseIndex,
-            fenceTokenIndexes,
-            isGitHubAlert: true
-          })
-          return true
-        }
+    let depth = 1
+    for (let i = paragraphOpenIndex + 2; i < tokens.length; i++) {
+      const type = tokens[i].type
+      if (type === 'blockquote_open') depth++
+      if (type === 'blockquote_close' && --depth === 0) {
+        sc.push({
+          ...semantic,
+          range: [n, i],
+          paragraphOpenIndex,
+          isGitHubAlert: true,
+        })
+        return true
       }
     }
-
     return false
   }
 
-  const setGitHubAlertsSemanticContainer = (state, _n, _hrType, sc, _sci, opt) => {
+  const setGitHubAlertsSemanticContainer = (state, sc, opt, edits) => {
     const tokens = state.tokens
-    const rs = sc.range[0]
-    const re = sc.range[1]
-    const sn = sc.sn
-    const sem = semantics[sn]
-
-    let paragraphOpenIndex = Number.isInteger(sc.paragraphOpenIndex) ? sc.paragraphOpenIndex : -1
-    let paragraphInlineIndex = Number.isInteger(sc.paragraphInlineIndex) ? sc.paragraphInlineIndex : -1
-    let paragraphCloseIndex = Number.isInteger(sc.paragraphCloseIndex) ? sc.paragraphCloseIndex : -1
-
-    if (
-      paragraphOpenIndex < rs
-      || paragraphInlineIndex !== paragraphOpenIndex + 1
-      || paragraphCloseIndex !== paragraphOpenIndex + 2
-      || tokens[paragraphOpenIndex]?.type !== 'paragraph_open'
-      || tokens[paragraphInlineIndex]?.type !== 'inline'
-      || tokens[paragraphCloseIndex]?.type !== 'paragraph_close'
-    ) {
-      paragraphOpenIndex = -1
-      paragraphInlineIndex = -1
-      paragraphCloseIndex = -1
-      for (let i = rs + 1; i <= re; i++) {
-        if (tokens[i].type === 'paragraph_open') {
-          paragraphOpenIndex = i
-          paragraphInlineIndex = i + 1
-          paragraphCloseIndex = i + 2
-          break
-        }
-      }
-    }
-
-    if (paragraphOpenIndex === -1) return 0
-    const { startMap, endMap } = resolveContainerMaps(tokens, rs, re, null)
+    const [rs, re] = sc.range
+    const sem = semantics[sc.sn]
+    const paragraphOpenIndex = sc.paragraphOpenIndex
+    const paragraphInlineIndex = paragraphOpenIndex + 1
+    const paragraphCloseIndex = paragraphOpenIndex + 2
+    const maps = resolveContainerMaps(tokens, rs, re, null)
 
     const paragraphOpenToken = tokens[paragraphOpenIndex]
     const paragraphInlineToken = tokens[paragraphInlineIndex]
     const paragraphCloseToken = tokens[paragraphCloseIndex]
-    const paragraphChildren = Array.isArray(paragraphInlineToken.children)
-      ? paragraphInlineToken.children
-      : (paragraphInlineToken.children = [])
-    const separateTitleParagraph = !opt?.githubTypeInlineLabel
-    const inlineLabelJointMode = separateTitleParagraph
-      ? INLINE_LABEL_JOINT_NONE
-      : normalizeInlineLabelJointMode(opt?.githubTypeInlineLabelJoint)
-    const inlineLabelHeadingMixin = !separateTitleParagraph && !!opt?.githubTypeInlineLabelHeadingMixin
-
-    if (Array.isArray(sc.fenceTokenIndexes)) {
-      for (let i = 0; i < sc.fenceTokenIndexes.length; i++) {
-        ensureLeadingFenceNewline(tokens[sc.fenceTokenIndexes[i]])
-      }
-    } else {
-      // Compatibility fallback for externally constructed match objects.
-      for (let i = rs + 1; i < re; i++) {
-        ensureLeadingFenceNewline(tokens[i])
-      }
-    }
-
-    if (paragraphChildren[0] && paragraphChildren[0].type === 'text') {
-      paragraphChildren[0].content = stripAlertMarkerPrefix(paragraphChildren[0].content)
-    }
-
-    if (paragraphInlineToken.content) {
-      paragraphInlineToken.content = stripAlertMarkerPrefix(paragraphInlineToken.content)
-    }
-
+    const paragraphChildren = paragraphInlineToken.children
+    paragraphChildren[0].content = stripMarker(paragraphChildren[0].content, sc.marker)
+    paragraphInlineToken.content = stripMarker(paragraphInlineToken.content, sc.marker)
     trimLeadingBreaks(paragraphChildren)
 
-    const shouldDropOriginalParagraph = !hasInlineContent(paragraphInlineToken, paragraphChildren)
-    let firstHeading = null
-    if (shouldDropOriginalParagraph && (inlineLabelHeadingMixin || opt?.labelControl)) {
-      firstHeading = findHeadingAfter(tokens, paragraphCloseIndex + 1, re)
-    }
-    const defaultHideLabel = sem.hideLabel || !!opt?.scHideSet?.has(sem.name)
-    const useHeadingLabelControl = !!(opt?.labelControl && shouldDropOriginalParagraph && firstHeading)
-    const labelControl = !opt?.labelControl
-      ? null
-      : (useHeadingLabelControl
-          ? resolveLabelControl(
-              tokens[firstHeading.openIndex],
-              tokens[firstHeading.inlineIndex],
-              undefined,
-              !!opt?.labelControlInlineFallback
-            )
-          : resolveLabelControl(
-              paragraphOpenToken,
-              paragraphInlineToken,
-              undefined,
-              !!opt?.labelControlInlineFallback
-            ))
-    const hideLabel = labelControl ? !!labelControl.hide : defaultHideLabel
-    const labelText = labelControl && !labelControl.hide ? labelControl.value : sc.actualName
-    const sToken = createContainerStartToken(
-      state,
-      sem,
-      hideLabel,
-      sc.actualName,
-      startMap
-    )
-    tokens[rs] = sToken
-    const eToken = createContainerEndToken(state, sem, endMap)
-    tokens[re] = eToken
-    let mixedIntoHeading = false
+    // attrs can consume a suffix without updating inline.content. Only live
+    // children tell us whether a body remains after removing the marker.
+    const paragraphControl = opt.labelControl
+      ? resolveLabelControl(paragraphOpenToken, paragraphInlineToken, undefined, opt.labelControlInlineFallback)
+      : null
+    const shouldDropOriginalParagraph = paragraphChildren.every(child => child.type === 'text' && !hasNonWhitespace(child.content))
+    const headingIndex = paragraphCloseIndex + 1
+    const headingFirst = shouldDropOriginalParagraph && headingIndex + 2 < re
+      && tokens[headingIndex].type === 'heading_open'
+      && tokens[headingIndex].level === paragraphOpenToken.level
+      && tokens[headingIndex + 1].type === 'inline'
+      && tokens[headingIndex + 2].type === 'heading_close'
+    const mixIntoHeading = opt.githubTypeInlineLabelHeadingMixin && headingFirst
+    const labelControl = opt.labelControl && headingFirst
+      ? resolveLabelControl(tokens[headingIndex], tokens[headingIndex + 1], undefined, opt.labelControlInlineFallback)
+      : paragraphControl
+    const hideLabel = labelControl ? labelControl.hide : sem.hideLabel || !!opt.scHideSet?.has(sem.name)
+    const { start, end } = createContainerTokens(state, sem, hideLabel, sc.actualName, maps, tokens[rs], opt.headingBoundaries)
+    tokens[rs] = start
+    tokens[re] = end
 
     if (!hideLabel) {
-      const labelBuild = buildGitHubLabelChildren(state, sem, sc, labelText, labelControl, inlineLabelJointMode)
-      const labelChildren = labelBuild.children
-      if (separateTitleParagraph) {
+      const labelText = labelControl ? labelControl.value : sc.actualName
+      const { children: labelChildren, spacer } = buildGitHubLabelChildren(
+        state, sem, sc, labelText, labelControl, opt.githubTypeInlineLabelJoint)
+      if (!opt.githubTypeInlineLabel) {
         const openMap = paragraphOpenToken?.map || null
         const inlineMap = paragraphInlineToken?.map || openMap
         const closeMap = paragraphCloseToken?.map || openMap
         const labelParagraphOpen = new state.Token('paragraph_open', 'p', 1)
         const labelParagraphInline = new state.Token('inline', '', 0)
         const labelParagraphClose = new state.Token('paragraph_close', 'p', -1)
+        if (shouldDropOriginalParagraph) labelParagraphOpen.attrs = paragraphOpenToken.attrs
+        labelParagraphOpen.level = paragraphOpenToken.level
+        labelParagraphInline.level = paragraphInlineToken.level
+        labelParagraphClose.level = paragraphCloseToken.level
         labelParagraphOpen.block = true
         labelParagraphInline.block = true
         labelParagraphClose.block = true
@@ -494,27 +251,37 @@ const createGitHubTypeContainer = (
 
         labelParagraphInline.children = labelChildren
         labelParagraphInline.content = ''
-        tokens.splice(paragraphOpenIndex, 0, labelParagraphOpen, labelParagraphInline, labelParagraphClose)
-      } else if (inlineLabelHeadingMixin && shouldDropOriginalParagraph && firstHeading) {
-        const headingInlineToken = tokens[firstHeading.inlineIndex]
+        if (shouldDropOriginalParagraph) {
+          tokens[paragraphOpenIndex] = labelParagraphOpen
+          tokens[paragraphInlineIndex] = labelParagraphInline
+          tokens[paragraphCloseIndex] = labelParagraphClose
+        } else {
+          edits.push({ index: paragraphOpenIndex, remove: 0, insert: [labelParagraphOpen, labelParagraphInline, labelParagraphClose] })
+        }
+      } else if (mixIntoHeading) {
+        // The marker paragraph disappears in mixin mode. Its identity
+        // belongs to the label, independently of the heading's own attrs.
+        const markerId = paragraphOpenToken.attrGet('id')
+        const markerClass = paragraphOpenToken.attrGet('class')
+        if (markerId) labelChildren[0].attrSet('id', markerId)
+        if (markerClass) labelChildren[0].attrJoin('class', markerClass)
+        const headingInlineToken = tokens[headingIndex + 1]
         const headingChildren = Array.isArray(headingInlineToken.children)
           ? headingInlineToken.children
           : (headingInlineToken.children = [])
-        prependInlineLabelWithSpacer(state, headingChildren, labelChildren, labelBuild.spacer)
-        mixedIntoHeading = true
+        prependInlineLabelWithSpacer(state, headingChildren, labelChildren, spacer)
+        if (opt.headingSectionContainer) {
+          opt.mixedHeadings ??= new Set()
+          opt.mixedHeadings.add(tokens[headingIndex])
+        }
       } else {
-        prependInlineLabelWithSpacer(state, paragraphChildren, labelChildren, labelBuild.spacer)
+        prependInlineLabelWithSpacer(state, paragraphChildren, labelChildren, spacer)
       }
     }
 
-    if (shouldDropOriginalParagraph && (hideLabel || separateTitleParagraph || mixedIntoHeading)) {
-      const originalParagraphIndex = (separateTitleParagraph && !hideLabel)
-        ? paragraphOpenIndex + 3
-        : paragraphOpenIndex
-      tokens.splice(originalParagraphIndex, 3)
+    if (shouldDropOriginalParagraph && (hideLabel || mixIntoHeading)) {
+      edits.push({ index: paragraphOpenIndex, remove: 3, insert: [] })
     }
-
-    return 0
   }
 
   const githubAlertsBlock = (state, start, _end, silent) => {
@@ -527,7 +294,8 @@ const createGitHubTypeContainer = (
     if (state.src.charCodeAt(pos) !== 0x3E) return false
 
     const firstLineContent = state.src.slice(pos + 1, state.eMarks[start])
-    if (!findGitHubSemanticMatch(firstLineContent)) return false
+    // Runtime aliases are resolved in core, after front matter is available.
+    if (!hasAlertPrefix(trimLeadingMarkerWhitespace(firstLineContent))) return false
 
     const env = state.env || (state.env = {})
     const lineSet = env.semanticContainerGitHubCandidateLineSet instanceof Set

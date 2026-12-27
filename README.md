@@ -525,6 +525,9 @@ md.use(mditSemanticContainer)
 
 Behavior:
 - Non-empty string or string-array `sc.<semantic>` values extend aliases for semantic detection.
+  Within one array, the first matching alias wins. For example, with
+  `note: ["Outer: Inner", "Outer"]`, the label in `Outer: Inner: body`
+  is `Outer: Inner`. Reversing the array makes `Inner: body` the body text.
 - `sc.titlepage` controls frontmatter titlepage inference and is not treated as a semantic name.
 - Runtime `sc` aliases are treated as literal strings, not regex patterns. If you need regex-capable aliases, define them in locale data (`semantics/*.json`).
 - A runtime alias inherits the selected canonical semantic's output tag, classes, and default attributes, including any DPUB-ARIA `role`; adding `特別通知` to `notice`, for example, explicitly opts that local heading into `doc-notice`.
@@ -558,15 +561,18 @@ sc.titlepage: true
 ### labelControl
 
 Enable label override/hide via `label` attribute on the first paragraph or heading in a semantic container.
-Works with `markdown-it-attrs`, and can also work without it via inline-tail fallback.
+Choose either `@peaceroad/markdown-it-attrs` or `markdown-it-attrs` for a parser.
+Both install the same `curly_attributes` rule. Register one of them before or
+after this plugin. Neither is a runtime dependency of semantic-container.
 
 ```bash
-npm install markdown-it-attrs
+npm install @peaceroad/markdown-it-attrs
+# or npm install markdown-it-attrs
 ```
 
 ```js
 import mdit from 'markdown-it'
-import mditAttrs from 'markdown-it-attrs'
+import mditAttrs from '@peaceroad/markdown-it-attrs' // or 'markdown-it-attrs'
 import mditSemanticContainer from '@peaceroad/markdown-it-hr-sandwiched-semantic-container'
 
 const md = mdit()
@@ -574,7 +580,11 @@ const md = mdit()
   .use(mditSemanticContainer, { labelControl: true })
 ```
 
-Without `markdown-it-attrs`, you can still enable label parsing from trailing inline text:
+Without either plugin, `labelControl: true` already recognizes a final
+`{label="..."}`, `{label='...'}` or `{label=value}` in plain text.
+A soft break before a label-only line is consumed with the directive.
+An explicit hard break is preserved. This fallback does not parse IDs,
+classes, mixed groups or custom delimiters.
 
 ```js
 const md = mdit().use(mditSemanticContainer, {
@@ -594,7 +604,7 @@ Notice. A notice body. {label="重要なお知らせ"}
 ---
 [HTML]
 <section class="sc-notice" role="doc-notice">
-<p><span class="sc-notice-label">重要なお知らせ</span> A notice body.</p>
+<p><span class="sc-notice-label">重要なお知らせ<span class="sc-notice-label-joint">.</span></span> A notice body.</p>
 </section>
 ```
 
@@ -614,14 +624,123 @@ Notice. A notice body. {label=""}
 Notes:
 - `label="..."` replaces only the displayed label text.
 - `label=""` hides the label and sets `aria-label` on the container with the actual keyword written in Markdown, except for roleless `div` containers.
+- Each paragraph or heading contributes at most one leading label. For
+  example, `Lead. Note: read this` keeps `Note: read this` as the text of the
+  lead, even though `Note:` can introduce a container on its own.
 - This applies to standard labels, bracket format (`allowBracketJoint`), and GitHub alert format (`githubTypeContainer`).
 - Strong-label forms are also supported, including both `**Notice**。 body` and `**Notice。** body`.
-- If `labelControl` is disabled (or `label` is not parsed by another plugin), behavior is unchanged.
-- `labelControlInlineFallback` controls attrs-less parsing of trailing `{label=...}`:
-  - `true`: always enable fallback parser
-  - `false`: attrs-only mode
-  - `"auto"` (default): enable fallback when `curly_attributes` rule is not registered
-- With `markdown-it-attrs` and `labelControl: false`, `{label="..."}` is passed through as a raw HTML `label` attribute on the original element; if HTML validity is important, prefer `data-*` attributes when not using label control.
+- `labelControlInlineFallback: false` requires a parsed attribute. The default
+  `"auto"` and explicit `true` allow plain-text fallback only while
+  `curly_attributes` is absent or disabled. If you used `true` in 0.14.1 to
+  reinterpret text left by an active attrs rule, allow `label` in that
+  plugin's configuration and use its delimiters when upgrading to 0.15.0.
+- With attrs enabled, configure `allowedAttributes`, `allowedAttributeValues`,
+  `leftDelimiter` and `rightDelimiter` on that plugin. Only accepted `label`
+  attributes control a label. For example, with only `id` allowed,
+  `Note: body {label=Bad} {#ok}` can retain the first group as literal text.
+- With `labelControl: false`, an accepted `label` remains on its original
+  paragraph or heading. Prefer `data-*` when you need custom HTML attributes.
+
+#### Attribute ownership
+
+```markdown
+--- {#box .compact}
+
+## Note: Read first {#head .title label=Memo}
+
+Body {#body}
+
+---
+
+Next {#next}
+```
+
+The result has `<section class="sc-note compact" id="box">`, an `h2` with
+ID `head` and class `title`, and a paragraph with ID `body`. The label reads
+“Memo”. The paragraph with ID `next` stays outside.
+
+- The opening rule must become an actual `hr` token. Only its accepted `id`
+  and `class` transfer to the wrapper. An unshared closing rule can supply
+  them if the opener has no attributes. A shared rule belongs to the next
+  container. Use one group on the opener for predictable results.
+- Only rules in the same parent can form a pair. If pairs cross, the first
+  matching opener wins. A rule inside a quotation cannot close an outer pair.
+- In GitHub alerts, a trailing attribute line such as `> {#box .compact}`
+  can target the blockquote. Its ID and classes follow the replacement
+  container. Put `label` on the first paragraph or the immediately following
+  heading. In heading mixin mode, a marker-only paragraph's ID and classes
+  follow the generated label, leaving the heading's own attributes intact.
+- If a GitHub alert ends in a fence, an attribute-only line just after the
+  fence can produce an empty paragraph with those attributes. To target the
+  quote with either tested attrs package, put the attribute line directly
+  below a final paragraph of text inside the quote.
+
+#### Captioned images and table notes
+
+With `@peaceroad/markdown-it-figure-with-p-caption` 0.24.1 and either attrs
+plugin, keep one attribute group per target.
+
+```markdown
+--- {#box}
+
+Note: A captioned image.
+
+![Cat](a.png){#photo .zoom} {#frame .wide}
+
+Figure. Cat {#cap .label}
+
+---
+```
+
+The section keeps `box`. The group touching the image goes on `img`, the
+space-separated group goes on `figure`, and the caption keeps `cap` on
+`figcaption`. Use the active attrs delimiters. A suffix left as text can
+prevent figure wrapping. Without attrs, the figure plugin's fallback accepts
+a single trailing group on the image paragraph and leaves multiple groups
+as text.
+
+When the figure plugin's `notes.enabled` option is on, table notes stay
+inside the figure. A marker such as `[^tn-1]` inside link text or an image
+description stays literal and contributes no backlink.
+
+#### Fenced code and terminal output
+
+The attrs plugin parses and filters fence attributes. The active fence
+renderer chooses the HTML element that receives them. With the standard
+markdown-it renderer in the tested ESM setup, `js {#code}` puts the ID on
+`pre` with the peaceroad fork and on `code` with upstream 5.0.1.
+
+With `@peaceroad/markdown-it-renderer-fence` 0.11.0, both attrs packages
+give the same default placement. For example, with
+`@peaceroad/markdown-it-figure-with-p-caption` also enabled, this input
+keeps each ID on its own block.
+
+```markdown
+--- {#box}
+
+Note: Run the command.
+
+Terminal. Current directory {#caption}
+
+~~~console {#output .demo start=7}
+$ pwd
+/work
+~~~
+
+---
+```
+
+The section has ID `box`, the `figcaption` has ID `caption`, and the `pre`
+has ID `output` and class `demo`. The inner `samp` carries `language-console`
+and `data-pre-start="7"`. Use `Code.` with a language such as `js` for a
+captioned `code` block. With figure-with-p-caption 0.24.1, use `samp`,
+`shell` or `console` for a terminal caption. A renderer-only tag override
+such as `bash {samp}` does not change that version's caption detection.
+
+For the earlier placement of general attributes on `code` or `samp`, pass
+`{ fenceAttrsOnPre: false }` to **renderer-fence**. The option of the same
+name on attrs does not control this custom renderer. Semantic containers
+preserve the original fence tokens and require neither companion at runtime.
 
 ### removeJointAtLineEnd
 
@@ -806,6 +925,10 @@ Examples:
 ### githubTypeContainer
 
 Enable GitHub-style alert containers using `> [!TYPE]` syntax or full-width `> ［！TYPE］` syntax.
+Start the first line of the quote with the marker. Use matching brackets.
+A marker on a later line, a shortcut reference link, or a marker with mixed
+bracket widths stays ordinary Markdown. Built-in labels and runtime aliases
+can appear together in the same document.
 
 ```js
 mdit().use(mditSemanticContainer, {"githubTypeContainer": true})
@@ -926,7 +1049,10 @@ For ebook title pages, prefer the `h1` titlepage inference above or parsed front
 When an explicit titlepage label is hidden with `label=""`, the roleless `div` container does not receive an `aria-label` fallback; titlepage is treated as a page-like design block unless a separate role-bearing wrapper is introduced by another tool.
 If a workflow needs titlepages to be exposed as accessible named groups, add an explicit role-bearing wrapper such as `role="group"` in that workflow instead of relying on the default roleless `div`.
 
-For files with parsed frontmatter, you can omit the extra opening body `hr` and ask the plugin to wrap from the first content `h1` to before the first `h2` or next `h1`:
+With parsed frontmatter, `sc.titlepage: true` lets you omit the opening body
+`hr`. The titlepage starts at the first content `h1` and ends before the next
+`h1` or `h2` in the same scope. Headings inside a nested semantic container
+or GitHub alert stay inside that container and do not end the titlepage.
 
 ```yaml
 ---
@@ -952,8 +1078,11 @@ This mode is opt-in because it expands detection scope from paragraph-only no-`h
 mdit().use(mditSemanticContainer, { headingSectionContainer: true })
 ```
 
-The container starts at the matched heading and continues until the next heading of the same level or a higher level.
-Smaller headings stay inside the container.
+The container starts at the matched heading and ends at the next heading of
+the same or a higher level within the same parent. Smaller headings stay
+inside it and can open nested sections. A nested section always closes before
+its parent, including a parent delimited by horizontal rules. A heading
+that already includes a GitHub alert label keeps the rest of its title as text.
 
 ```md
 ## Notice. Heading
@@ -1005,8 +1134,20 @@ npm test
 npm run labels:audit:strict
 ```
 
-Use the deterministic benchmark when a change touches parser phases, hot paths, rule ordering, or candidate planning:
+The aggregate runs the same fixtures and integration checks with each attrs
+package, then the markdown-it compatibility suite. Run a single host with
+`npm run test:attrs:upstream` or `npm run test:attrs:peaceroad`.
+The integration suite compares both registration orders with attrs alone
+and covers captioned images, tables, code, footnotes, Japanese emphasis
+and CJK line breaks. The renderer-fence tests cover both placement modes,
+captioned code and terminal blocks, line notes, filters and repeated
+rendering of parsed tokens. After upgrading figure-with-p-caption, check its
+resolved footnote and caption helpers with `npm ls --all` and rerun the
+aggregate.
+
+Use the deterministic benchmarks for parser and ordering changes.
 
 ```bash
 npm run performance:ab
+npm run performance:order
 ```

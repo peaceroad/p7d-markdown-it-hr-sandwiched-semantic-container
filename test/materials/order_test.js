@@ -6,7 +6,7 @@
  * 
  * Key findings:
  * - mditSemanticContainer must run AFTER 'text_join' to avoid breaking footnote backlinks
- * - Plugin order matters: FootnoteHere → SemanticContainer is the correct order
+ * - Both installation orders should preserve footnote backlinks.
  */
 import mdit from 'markdown-it'
 import mditSemanticContainer from '../../index.js'
@@ -55,13 +55,13 @@ A paragraph.[^2]
 
 console.log('=== Plugin Order Comparison ===');
 
-console.log('\n--- FootnoteHere → SemanticContainer (correct order) ---');
+console.log('\n--- FootnoteHere → SemanticContainer ---');
 const md1 = mdit().use(mditFootnoteHere).use(mditSemanticContainer);
 showRuleOrder(md1, 'FootnoteHere → SemanticContainer');
 const result1 = md1.render(testContent);
 console.log('\nBacklink check:', result1.includes('class="fn-backlink"') && result1.includes('[2]</a> A footnote 2') ? '✓ OK' : '✗ NG');
 
-console.log('\n--- SemanticContainer → FootnoteHere (problematic order) ---');
+console.log('\n--- SemanticContainer → FootnoteHere ---');
 const md2 = mdit().use(mditSemanticContainer).use(mditFootnoteHere);
 showRuleOrder(md2, 'SemanticContainer → FootnoteHere');
 const result2 = md2.render(testContent);
@@ -74,7 +74,7 @@ console.log('\nBacklink check:', result2.includes('class="fn-backlink"') && resu
 // analyzeTokens(tokens1);
 
 // const tokens2 = md2.parse(testContent);
-// console.log('\n--- Tokens from problematic order ---');
+// console.log('\n--- Tokens from semantic-first order ---');
 // analyzeTokens(tokens2);
 
 console.log('\n=== Rule Order Comparison ===');
@@ -86,4 +86,4 @@ const mdBoth = mdit().use(mditFootnoteHere).use(mditSemanticContainer);
 showRuleOrder(mdPlain, 'Plain markdown-it');
 showRuleOrder(mdWithFootnote, 'With FootnoteHere');
 showRuleOrder(mdWithSemantic, 'With SemanticContainer');
-showRuleOrder(mdBoth, 'Both plugins (correct order)');
+showRuleOrder(mdBoth, 'Both plugins');

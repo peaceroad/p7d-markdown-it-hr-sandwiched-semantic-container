@@ -2,6 +2,53 @@
 
 Notable changes to this project are documented in this file.
 
+## 0.15.0 - 2026-12-27
+
+Containers now retain IDs and classes from the horizontal rules and GitHub
+blockquotes they replace. Nested sections close within their parent, and
+label handling respects the active attrs plugin's filters and delimiters.
+The semantic catalog and runtime dependencies are unchanged.
+
+### Upgrading from 0.14.1
+
+- With `labelControl: true`, an active attrs plugin now has the final say
+  on `label`, even with `labelControlInlineFallback: true`. If you relied on
+  the fallback, allow `label` in your attrs configuration and use its
+  delimiters. Without an active attrs rule, `"auto"` and `true` still
+  recognize a trailing `{label=...}`.
+- To give the container an ID or class, put it on the opening rule, for
+  example `--- {#box .compact}`. A shared rule belongs to the next container.
+  Heading and body attributes stay on their own elements. Check for duplicate
+  IDs if you previously added the same ID elsewhere as a workaround.
+- With `githubTypeContainer: true`, put the marker on the first quote line
+  and pair the brackets, as in `> [!NOTE]` or `> ［！注意］`. Later markers,
+  mismatched brackets and shortcut links remain ordinary Markdown.
+
+### Fixes
+
+- Preserved body formatting, repeated bracket text and intentional line
+  breaks. Hiding a label no longer lets a second label in the same paragraph
+  or heading start another container.
+- Removed the extra leading newline in GitHub alert code blocks and avoided
+  empty paragraphs left by marker removal.
+- Kept nested and adjacent containers balanced. Headings inside a child
+  container no longer end an outer heading section or a frontmatter
+  titlepage opened with `sc.titlepage: true`.
+- Preserved the order of overlapping `semanticContainerSc` aliases across
+  renders. GitHub alerts now recognize custom and built-in labels together
+  in the same document.
+
+### Performance and compatibility
+
+- Batched block edits to avoid repeatedly shifting the document's tokens.
+  Changing runtime aliases now recompiles only affected catalog entries.
+- Tested with markdown-it 15.2.2 and either `markdown-it-attrs` 5.0.1 or
+  `@peaceroad/markdown-it-attrs` 5.0.1-p7d.2. Register one attrs plugin
+  per parser, in either order with this plugin.
+- Added integration tests for image attributes, table notes, captioned code
+  and terminal output with figure-with-p-caption 0.24.1 and renderer-fence
+  0.11.0. These companions remain development dependencies.
+
 ## 0.14.1 - 2026-08-30
 
 Version 0.14.1 updates the development and compatibility-test baseline to

@@ -1,26 +1,18 @@
 import { buildSemantics } from './src/semantics.js'
 import { createBracketFormat } from './src/bracket-format.js'
 import { createGitHubTypeContainer } from './src/github-type-container.js'
-import {
-  SEMANTIC_LABEL_NUMBER_SUFFIX_PATTERN,
-  buildSemanticAliasPatternLists,
-  buildExactSemanticLabelRegexes,
-} from './src/semantic-alias.js'
+import { compileSemantic, buildExactSemanticLabelRegexes, createCachedLabelMatcher } from './src/semantic-alias.js'
 import { buildSemanticLeadCandidates } from './src/semantic-lead.js'
 import { createHrBlockCandidateCollector } from './src/semantic-hr-candidates.js'
+import { applyBlockEdits } from './src/container-token.js'
 import { createStandardContainerApplier } from './src/standard-applier.js'
 import { resolveContainerRangeEnd, resolveHeadingSectionRangeEnd } from './src/container-range.js'
 import { createFrontmatterTitlepageFinder, createHeadingTitlepageMatcher, setHeadingTitlepageContainer } from './src/heading-titlepage.js'
 
-const strongMark = '[*_]{2}'
-
-const semanticsHalfJoint = '[:.]'
-const semanticsFullJoint = '[　：。．]'
 const STRONG_MARK_GLOBAL_REG = /[*_]{2}/g
 const MATCH_CACHE_MAX = 256
 const SC_ENGINE_CACHE_MAX = 32
 const BASE_ALIAS_OWNER_CACHE_MAX = 256
-const CACHE_MISS = 0
 const INSTALL_SENTINEL = Symbol.for('@peaceroad/markdown-it-hr-sandwiched-semantic-container:installed')
 const CODE_STAR = 42
 const CODE_MINUS = 45
@@ -42,30 +34,10 @@ const EMPTY_RUNTIME_PLAN = Object.freeze({
   hrCandidates: null,
   githubCandidateLineSet: null,
 })
-const EMPTY_HR_CANDIDATE_PLAN = Object.freeze({
-  handledAll: true,
-  appliedStartLineSet: null,
-  plannedEdits: null,
-})
-const EMPTY_GITHUB_CANDIDATE_PLAN = Object.freeze({
-  handledAll: true,
-  appliedLineSet: null,
-  plannedEdits: null,
-})
-
 const isAsciiAlnum = (code) => (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
 const isPotentialLabelLeadCode = (code) => code === CODE_STAR || code === CODE_UNDERSCORE || code >= 128 || isAsciiAlnum(code)
 const hasOwn = (obj, key) => !!obj && Object.prototype.hasOwnProperty.call(obj, key)
 const isStandardContainerLeadToken = (tokenType) => tokenType === 'paragraph_open' || tokenType === 'heading_open'
-const isStandaloneWalkTargetToken = (tokenType, allowStandaloneParagraph, allowGitHubBlockquote, allowHeadingSection) => (
-  (allowStandaloneParagraph && tokenType === 'paragraph_open')
-  || (allowHeadingSection && tokenType === 'heading_open')
-  || (allowGitHubBlockquote && tokenType === 'blockquote_open')
-)
-const isHrDelimitedWalkTargetToken = (tokenType, allowGitHubBlockquote) => (
-  isStandardContainerLeadToken(tokenType)
-  || (allowGitHubBlockquote && tokenType === 'blockquote_open')
-)
 const hasSemanticJointInPrefix = (content, startIndex) => {
   const end = Math.min(content.length, startIndex + SEMANTIC_PREFIX_SCAN_MAX)
   for (let i = startIndex; i < end; i++) {
@@ -85,12 +57,6 @@ const hasSemanticJointInPrefix = (content, startIndex) => {
   return false
 }
 
-const normalizeAliasToken = (value) => {
-  if (value === undefined || value === null) return ''
-  const token = String(value).trim()
-  return token ? token.toLowerCase() : ''
-}
-
 const parseBooleanFlag = (value) => (
   value === true
   || value === 1
@@ -108,36 +74,17 @@ const buildSemanticNameMap = (semantics) => {
   return semanticNameByLower
 }
 
-const createBaseAliasOwnerResolver = (semantics, semanticAliasPatternLists) => {
-  const canonicalOwnerMap = new Map()
-  for (let i = 0; i < semantics.length; i++) {
-    const sem = semantics[i]
-    const semName = sem?.name
-    if (!semName) continue
-    const nameToken = normalizeAliasToken(semName)
-    if (nameToken && !canonicalOwnerMap.has(nameToken)) {
-      canonicalOwnerMap.set(nameToken, semName)
-    }
-  }
-
+const createBaseAliasOwnerResolver = (semantics, semanticNameByLower) => {
   const resolvedOwnerCache = new Map()
-  let exactSemanticLabelRegexes = null
+  let exactSemanticLabelRegexes
 
-  return (value) => {
-    const token = normalizeAliasToken(value)
-    if (!token) return ''
-
-    const canonicalOwner = canonicalOwnerMap.get(token)
+  return (value, token) => {
+    const canonicalOwner = semanticNameByLower.get(token)
     if (canonicalOwner) return canonicalOwner
     const cachedOwner = resolvedOwnerCache.get(token)
     if (cachedOwner !== undefined) return cachedOwner
 
-    if (!exactSemanticLabelRegexes) {
-      exactSemanticLabelRegexes = buildExactSemanticLabelRegexes(
-        semantics,
-        semanticAliasPatternLists
-      )
-    }
+    exactSemanticLabelRegexes ??= buildExactSemanticLabelRegexes(semantics)
 
     let owner = ''
     for (let i = 0; i < exactSemanticLabelRegexes.length; i++) {
@@ -212,29 +159,22 @@ const resolveSemanticContainerSc = (rawSc, semanticNameByLower, resolveBaseAlias
 
     for (let ai = 0; ai < aliases.length; ai++) {
       const alias = aliases[ai]
-      const aliasToken = normalizeAliasToken(alias)
-      if (!aliasToken) continue
+      const aliasToken = alias.toLowerCase()
 
-      const scOwner = scAliasOwnerMap.get(aliasToken)
-      if (scOwner && scOwner !== semanticName) {
-        warnings.push('semanticContainerSc: alias "' + alias + '" conflicts with "' + scOwner + '" and is ignored for "' + semanticName + '"')
+      const owner = scAliasOwnerMap.get(aliasToken) || resolveBaseAliasOwner(alias, aliasToken)
+      if (owner) {
+        if (owner !== semanticName) {
+          warnings.push('semanticContainerSc: alias "' + alias + '" conflicts with "' + owner + '" and is ignored for "' + semanticName + '"')
+        }
         continue
       }
-      if (scOwner) continue
-
-      const baseOwner = resolveBaseAliasOwner(alias)
-      if (baseOwner && baseOwner !== semanticName) {
-        warnings.push('semanticContainerSc: alias "' + alias + '" conflicts with "' + baseOwner + '" and is ignored for "' + semanticName + '"')
-        continue
-      }
-      if (baseOwner) continue
 
       if (!semanticAliases) {
-        semanticAliases = new Set()
+        semanticAliases = []
         aliasBySemantic.set(semanticName, semanticAliases)
       }
       scAliasOwnerMap.set(aliasToken, semanticName)
-      semanticAliases.add(alias)
+      semanticAliases.push(alias)
     }
   }
 
@@ -242,54 +182,12 @@ const resolveSemanticContainerSc = (rawSc, semanticNameByLower, resolveBaseAlias
     return null
   }
 
-  const semanticNames = Array.from(aliasBySemantic.keys()).sort()
-  const keyParts = []
-  for (let i = 0; i < semanticNames.length; i++) {
-    const semanticName = semanticNames[i]
-    const aliases = Array.from(aliasBySemantic.get(semanticName)).sort()
-    keyParts.push(semanticName + '=' + aliases.join('\u0001'))
-  }
-
-  return {
-    aliasBySemantic,
-    aliasKey: keyParts.join('\u0002'),
-    hideSet,
-    warnings,
-  }
-}
-
-const mergeSemanticsWithScAliases = (baseSemantics, aliasBySemantic) => {
-  if (!aliasBySemantic || aliasBySemantic.size === 0) return baseSemantics
-
-  const semantics = baseSemantics.slice()
-
-  for (let i = 0; i < baseSemantics.length; i++) {
-    const sem = baseSemantics[i]
-    const additions = aliasBySemantic.get(sem.name)
-    if (!additions || additions.size === 0) continue
-    const literalAliases = Array.isArray(sem.literalAliases) && sem.literalAliases.length
-      ? sem.literalAliases.slice()
-      : []
-    const seen = new Set(sem.aliases)
-    for (let ai = 0; ai < literalAliases.length; ai++) {
-      seen.add(literalAliases[ai])
-    }
-    let changed = false
-    for (const alias of additions) {
-      if (seen.has(alias)) continue
-      seen.add(alias)
-      literalAliases.push(alias)
-      changed = true
-    }
-    if (changed) {
-      semantics[i] = {
-        ...sem,
-        literalAliases,
-      }
-    }
-  }
-
-  return semantics
+  // Alternative order affects overlapping labels. Sort only the semantic
+  // names, and encode the structure so literal control characters are safe.
+  const aliasKey = aliasBySemantic.size
+    ? JSON.stringify([...aliasBySemantic.keys()].sort().map(name => [name, aliasBySemantic.get(name)]))
+    : ''
+  return { aliasBySemantic, aliasKey, hideSet, warnings }
 }
 
 const pushScWarnings = (state, warnings) => {
@@ -305,15 +203,15 @@ const pushScWarnings = (state, warnings) => {
 
 const createRenderOptions = (md, opt, hideSet, frontmatterTitlepage) => {
   const hasHideSet = !!hideSet && hideSet.size > 0
-  const resolveInlineFallback = opt.labelControlInlineFallback === 'auto'
-  if (!hasHideSet && !frontmatterTitlepage && !resolveInlineFallback) return opt
+  // A surviving literal suffix is not evidence that attrs accepted it.
+  const attrsActive = opt.labelControlInlineFallback && hasCoreRule(md, 'curly_attributes')
+  if (!hasHideSet && !frontmatterTitlepage && !attrsActive && !opt.headingSectionContainer) return opt
 
   const renderOpt = Object.create(opt)
+  if (opt.headingSectionContainer || frontmatterTitlepage) renderOpt.headingBoundaries = new Map()
   if (hasHideSet) renderOpt.scHideSet = hideSet
   if (frontmatterTitlepage) renderOpt.frontmatterTitlepage = true
-  if (resolveInlineFallback) {
-    renderOpt.labelControlInlineFallback = !hasCoreRule(md, 'curly_attributes')
-  }
+  if (attrsActive) renderOpt.labelControlInlineFallback = false
   return renderOpt
 }
 
@@ -345,39 +243,34 @@ const normalizeHrRuntimePlan = (tokens, rawStartKeySet) => {
     return EMPTY_RUNTIME_PLAN
   }
 
-  const pendingStartCandidateByType = {
-    '*': null,
-    '-': null,
-    '_': null,
-  }
+  // A rule in a nested list or quote cannot close a parent's container.
+  const pendingByLevel = []
   const hrStartLineKeySet = new Set()
   const hrCandidates = []
 
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
+    const level = token?.level ?? 0
+    if (token?.nesting === -1 && pendingByLevel.length > level + 1) {
+      pendingByLevel.length = level + 1
+    }
     if (token?.type === 'hr' && token?.map && Number.isInteger(token.map[0])) {
       const hrType = getHrTypeFromMarkup(token.markup || '')
       if (!hrType) continue
 
-      const pending = pendingStartCandidateByType[hrType]
+      const pending = pendingByLevel[level]?.[hrType]
       if (!pending) continue
 
-      hrStartLineKeySet.add(pending.startKey)
-      hrCandidates.push({
-        openHrLine: pending.openHrLine,
-        startLine: pending.startLine,
-        hrType,
-        endHrLine: token.map[0],
-        startTokenIndex: pending.startTokenIndex,
-        endTokenIndex: i,
-      })
-      pendingStartCandidateByType[hrType] = null
+      hrStartLineKeySet.add(createHrCandidateKey(pending.startLine, hrType))
+      pending.endHrLine = token.map[0]
+      pending.endTokenIndex = i
+      pendingByLevel[level][hrType] = null
       continue
     }
 
     if (!token?.map || !Number.isInteger(token.map[0]) || i === 0) continue
     const prev = tokens[i - 1]
-    if (prev?.type !== 'hr') continue
+    if (prev?.type !== 'hr' || prev.level !== token.level) continue
 
     const hrType = getHrTypeFromMarkup(prev.markup || '')
     if (!hrType) continue
@@ -386,13 +279,23 @@ const normalizeHrRuntimePlan = (tokens, rawStartKeySet) => {
     const startKey = createHrCandidateKey(startLine, hrType)
     if (!rawStartKeySet.has(startKey)) continue
 
-    pendingStartCandidateByType[hrType] = {
+    const pending = (pendingByLevel[level] ??= {})
+    const candidate = {
       openHrLine: Number.isInteger(prev?.map?.[0]) ? prev.map[0] : null,
       startLine,
-      startKey,
+      hrType,
       startTokenIndex: i,
     }
+    pending[hrType] = candidate
+    hrCandidates.push(candidate)
   }
+
+  // Keep opening order even when nested ranges close in the opposite order.
+  let count = 0
+  for (const candidate of hrCandidates) {
+    if (candidate.endTokenIndex !== undefined) hrCandidates[count++] = candidate
+  }
+  hrCandidates.length = count
 
   return createRuntimePlan(
     hrStartLineKeySet.size > 0 ? hrStartLineKeySet : null,
@@ -401,42 +304,19 @@ const normalizeHrRuntimePlan = (tokens, rawStartKeySet) => {
   )
 }
 
-const buildRuntimePlan = (state) => {
-  const env = state?.env
+const buildRuntimePlan = ({ tokens, env }) => {
   const keySet = toNonEmptySetOrNull(env?.semanticContainerHrCandidateKeySet)
-  const activeGitHubCandidateLineSet = toNonEmptySetOrNull(state?.env?.semanticContainerGitHubCandidateLineSet)
+  const githubLines = toNonEmptySetOrNull(env?.semanticContainerGitHubCandidateLineSet)
+  if (!keySet) return githubLines ? createRuntimePlan(null, null, githubLines) : EMPTY_RUNTIME_PLAN
 
-  if (keySet) {
-    const normalizedHrPlan = normalizeHrRuntimePlan(state?.tokens, keySet)
-    if (env) {
-      env.semanticContainerHrCandidates = normalizedHrPlan.hrCandidates || []
-      const envKeySet = env.semanticContainerHrCandidateKeySet instanceof Set
-        ? env.semanticContainerHrCandidateKeySet
-        : (env.semanticContainerHrCandidateKeySet = new Set())
-      envKeySet.clear()
-      if (normalizedHrPlan.hrStartLineKeySet) {
-        for (const candidateKey of normalizedHrPlan.hrStartLineKeySet) {
-          envKeySet.add(candidateKey)
-        }
-      }
-    }
-
-    if (!normalizedHrPlan.hrStartLineKeySet) {
-      return activeGitHubCandidateLineSet
-        ? createRuntimePlan(null, null, activeGitHubCandidateLineSet)
-        : EMPTY_RUNTIME_PLAN
-    }
-
-    return createRuntimePlan(
-      normalizedHrPlan.hrStartLineKeySet,
-      normalizedHrPlan.hrCandidates,
-      activeGitHubCandidateLineSet
-    )
+  const { hrStartLineKeySet, hrCandidates } = normalizeHrRuntimePlan(tokens, keySet)
+  // Keep the env Set stable across renders and separate from walker exclusions.
+  env.semanticContainerHrCandidates = hrCandidates || []
+  keySet.clear()
+  if (hrStartLineKeySet) {
+    for (const key of hrStartLineKeySet) keySet.add(key)
   }
-
-  return activeGitHubCandidateLineSet
-    ? createRuntimePlan(null, null, activeGitHubCandidateLineSet)
-    : EMPTY_RUNTIME_PLAN
+  return createRuntimePlan(hrStartLineKeySet, hrCandidates, githubLines)
 }
 
 const readTitlepageFlag = (source) => {
@@ -517,22 +397,6 @@ const resolveRenderInputs = (state, md, mdStateRef) => {
   }
 }
 
-const buildSemanticsReg = (semantics, semanticAliasPatternLists) => semantics.map((sem, sn) => {
-  const aliasPatterns = semanticAliasPatternLists[sn]
-  const aliasStr = aliasPatterns.length
-    ? '|' + aliasPatterns.join('|')
-    : ''
-  const pattern =
-    '^(' + strongMark + ')?((?:' + sem.name + aliasStr + ')' + SEMANTIC_LABEL_NUMBER_SUFFIX_PATTERN + ')'
-    + '(?:'
-    + '(' + semanticsHalfJoint + ') *?\\1(?: |$)'
-    + '| *?\\1 *?(' + semanticsHalfJoint + ') '
-    + '|(' + semanticsFullJoint + ') *?\\1'
-    + '| *?\\1 *?(' + semanticsFullJoint + ')'
-    + ' *?)'
-  return new RegExp(pattern, 'i')
-})
-
 const normalizeSemanticDenySet = (value) => {
   const list = typeof value === 'string'
     ? [value]
@@ -550,8 +414,7 @@ const normalizeSemanticDenySet = (value) => {
   return denySet.size > 0 ? denySet : null
 }
 
-const createLabelMatcher = (semantics, semanticsReg, semanticLeadCandidates) => {
-  const { candidatesByLead, fallback } = semanticLeadCandidates
+const createLabelMatcher = (semantics, leads, findBracketSemanticMatch) => {
   const parseMatchedSemantic = (sn, actualMatch) => {
     let actualNameJoint = ''
     let hasLastJoint = false
@@ -581,21 +444,12 @@ const createLabelMatcher = (semantics, semanticsReg, semanticLeadCandidates) => 
       hasHalfJoint,
     }
   }
-  const matchCache = new Map()
-  const cacheSet = (key, value) => {
-    if (matchCache.size >= MATCH_CACHE_MAX) {
-      const firstKey = matchCache.keys().next().value
-      matchCache.delete(firstKey)
-    }
-    matchCache.set(key, value)
-  }
-
-  const findMatchedSemantic = (state, n) => {
-    const tokens = state.tokens
-    const nextToken = tokens[n+1]
+  const match = createCachedLabelMatcher(semantics.map(sem => sem.standardReg), leads, parseMatchedSemantic, MATCH_CACHE_MAX)
+  return (state, n) => {
+    const nextToken = state.tokens[n + 1]
     if (nextToken?.type !== 'inline') return null
 
-    const content = nextToken?.content
+    const content = nextToken.content
     if (!content) return null
     let leadIndex = 0
     const firstCode = content.charCodeAt(0)
@@ -604,69 +458,12 @@ const createLabelMatcher = (semantics, semanticsReg, semanticLeadCandidates) => 
       leadIndex = 2
     }
     const leadCode = content.charCodeAt(leadIndex)
-    if (!leadCode) return null
-    if (leadCode === CODE_LEFT_BRACKET || leadCode === CODE_FULLWIDTH_LEFT_BRACKET) return null
-    if (!isPotentialLabelLeadCode(leadCode)) {
-      return null
+    if (leadCode === CODE_LEFT_BRACKET || leadCode === CODE_FULLWIDTH_LEFT_BRACKET) {
+      return findBracketSemanticMatch?.(nextToken, leadIndex) || null
     }
-    if (!hasSemanticJointInPrefix(content, leadIndex)) {
-      return null
-    }
-
-    let matchedSemantic = null
-    const cached = matchCache.get(content)
-    if (cached !== undefined) {
-      if (cached === CACHE_MISS) return null
-      matchedSemantic = cached
-    } else {
-      let sn = 0
-      let actualName = null
-      const leadKey = content[leadIndex].toLowerCase()
-      let candidates = candidatesByLead.get(leadKey)
-      if (!candidates) {
-        if (fallback.length === 0) {
-          cacheSet(content, CACHE_MISS)
-          return null
-        }
-        candidates = fallback
-      }
-      for (let ci = 0; ci < candidates.length; ci++) {
-        sn = candidates[ci]
-        actualName = content.match(semanticsReg[sn])
-        if(actualName) break
-      }
-      if(!actualName) {
-        cacheSet(content, CACHE_MISS)
-        return null
-      }
-      matchedSemantic = parseMatchedSemantic(sn, actualName)
-      cacheSet(content, matchedSemantic)
-    }
-    return matchedSemantic
+    if (!isPotentialLabelLeadCode(leadCode) || !hasSemanticJointInPrefix(content, leadIndex)) return null
+    return match(content, leadIndex)
   }
-
-  const checkStandardLabel = (state, n, hrType, sc, checked) => {
-    const matchedSemantic = findMatchedSemantic(state, n)
-    if (!matchedSemantic) return false
-
-    const rangeEnd = resolveContainerRangeEnd(state.tokens, n, hrType)
-    if (rangeEnd < 0) return false
-    sc.push({
-      range: [n, rangeEnd],
-      continued: checked,
-      sn: matchedSemantic.sn,
-      hrType: hrType,
-      actualCont: matchedSemantic.actualCont,
-      actualContNoStrong: matchedSemantic.actualContNoStrong,
-      actualName: matchedSemantic.actualName,
-      actualNameJoint: matchedSemantic.actualNameJoint,
-      hasLastJoint: matchedSemantic.hasLastJoint,
-      hasHalfJoint: matchedSemantic.hasHalfJoint,
-    })
-    return true
-  }
-
-  return { checkStandardLabel, findMatchedSemantic }
 }
 
 const getPlainTextInlineContent = (token) => {
@@ -681,16 +478,20 @@ const getPlainTextInlineContent = (token) => {
   return content
 }
 
-const createHeadingNoJointMatcher = (semantics, headingNoJointReg, denySet, semanticLeadCandidates) => {
-  const { candidatesByLead, fallback } = semanticLeadCandidates
-  const matchCache = new Map()
-  const cacheSet = (key, value) => {
-    if (matchCache.size >= MATCH_CACHE_MAX) {
-      const firstKey = matchCache.keys().next().value
-      matchCache.delete(firstKey)
-    }
-    matchCache.set(key, value)
-  }
+const createHeadingNoJointMatcher = (semantics, denySet, leads) => {
+  // A hidden label would leave an exact heading empty. Apply this and the
+  // parser's fixed exclusions once, before searching any heading text.
+  const regexes = semantics.map(sem =>
+    sem.hideLabel || denySet?.has(sem.name.toLowerCase()) ? null : sem.exactReg)
+  const match = createCachedLabelMatcher(regexes, leads, (sn, [actualName]) => ({
+    sn,
+    actualCont: actualName,
+    actualContNoStrong: actualName,
+    actualName,
+    actualNameJoint: '',
+    hasLastJoint: false,
+    hasHalfJoint: false,
+  }), MATCH_CACHE_MAX)
 
   return (state, n) => {
     const tokens = state.tokens
@@ -706,45 +507,7 @@ const createHeadingNoJointMatcher = (semantics, headingNoJointReg, denySet, sema
     if (!leadCode || !isPotentialLabelLeadCode(leadCode)) return null
     if (leadCode === CODE_LEFT_BRACKET || leadCode === CODE_FULLWIDTH_LEFT_BRACKET) return null
 
-    const cached = matchCache.get(content)
-    if (cached !== undefined) return cached === CACHE_MISS ? null : cached
-
-    const leadKey = content[0].toLowerCase()
-    let candidates = candidatesByLead.get(leadKey)
-    if (!candidates) {
-      if (fallback.length === 0) {
-        cacheSet(content, CACHE_MISS)
-        return null
-      }
-      candidates = fallback
-    }
-
-    for (let ci = 0; ci < candidates.length; ci++) {
-      const sn = candidates[ci]
-      const sem = semantics[sn]
-      // An exact jointless heading contains no body text to preserve. Matching
-      // a semantic whose label is hidden by default would therefore create an
-      // empty heading after application.
-      if (sem.hideLabel || denySet?.has(sem.name.toLowerCase())) continue
-
-      const matched = content.match(headingNoJointReg[sn])
-      if (!matched) continue
-      const actualName = matched[1]
-      const result = {
-        sn,
-        actualCont: actualName,
-        actualContNoStrong: actualName,
-        actualName,
-        actualNameJoint: '',
-        hasLastJoint: false,
-        hasHalfJoint: false,
-      }
-      cacheSet(content, result)
-      return result
-    }
-
-    cacheSet(content, CACHE_MISS)
-    return null
+    return match(content, 0)
   }
 }
 
@@ -762,14 +525,12 @@ const createSemanticFinder = (matchers) => {
   }
 }
 
-const createHeadingSectionFinder = (findHeadingSectionSemantic) => (state, n) => {
-  const token = state.tokens[n]
-  if (token?.type !== 'heading_open') return null
-
+const createHeadingSectionFinder = (findHeadingSectionSemantic) => (state, n, opt) => {
+  if (opt.mixedHeadings?.has(state.tokens[n])) return null
   const matchedSemantic = findHeadingSectionSemantic(state, n)
   if (!matchedSemantic) return null
 
-  const rangeEnd = resolveHeadingSectionRangeEnd(state.tokens, n)
+  const rangeEnd = resolveHeadingSectionRangeEnd(state.tokens, n, opt.headingBoundaries)
   if (rangeEnd < 0) return null
 
   return {
@@ -779,102 +540,14 @@ const createHeadingSectionFinder = (findHeadingSectionSemantic) => (state, n) =>
   }
 }
 
-const isAppliedHrCandidateLeadToken = (token, appliedHrCandidateStartLineSet) => (
-  !!appliedHrCandidateStartLineSet
-  && isStandardContainerLeadToken(token?.type)
-  && token?.map
-  && Number.isInteger(token.map[0])
-  && appliedHrCandidateStartLineSet.has(token.map[0])
-)
-
-const isAppliedGitHubCandidateBlockquote = (token, appliedGitHubCandidateLineSet) => (
-  !!appliedGitHubCandidateLineSet
-  && token?.type === 'blockquote_open'
-  && token?.map
-  && Number.isInteger(token.map[0])
-  && appliedGitHubCandidateLineSet.has(token.map[0])
-)
-
-const isNonGitHubCandidateBlockquote = (token, githubCandidateLineSet) => (
-  !!githubCandidateLineSet
-  && token?.type === 'blockquote_open'
-  && token?.map
-  && Number.isInteger(token.map[0])
-  && !githubCandidateLineSet.has(token.map[0])
-)
-
-const tryApplyStandaloneContainer = (
-  state,
-  tokens,
-  n,
-  token,
-  cn,
-  optLocal,
-  activeCheck,
-  findHeadingSectionContainer,
-  applyContainer,
-  githubCandidateLineSet,
-  appliedGitHubCandidateLineSet,
-  checkParagraphGuards
-) => {
-  if (optLocal.headingSectionContainer && token.type === 'heading_open') {
-    const sc = findHeadingSectionContainer ? findHeadingSectionContainer(state, n) : null
-    if (sc) {
-      const firstJump = applyContainer(state, n, '', sc, -1, optLocal)
-      return n + (firstJump > 0 ? firstJump : 1)
-    }
-    return n + 1
-  }
-
-  if (!optLocal.requireHrAtOneParagraph && token.type === 'paragraph_open') {
-    if (checkParagraphGuards) {
-      if (cn.has(n - 1)) return n + 1
-      if (tokens[n - 1].type === 'list_item_open') return n + 1
-    }
-    const sc = []
-    if (activeCheck(state, n, '', sc, false)) {
-      const firstJump = applyContainer(state, n, '', sc[0], -1, optLocal)
-      return n + (firstJump > 0 ? firstJump : 1)
-    }
-    return n + 1
-  }
-
-  if (optLocal.githubTypeContainer && token.type === 'blockquote_open') {
-    if (isAppliedGitHubCandidateBlockquote(token, appliedGitHubCandidateLineSet)) {
-      return n + 1
-    }
-    if (isNonGitHubCandidateBlockquote(token, githubCandidateLineSet)) {
-      return n + 1
-    }
-    const sc = []
-    if (activeCheck(state, n, '', sc, false)) {
-      const firstJump = applyContainer(state, n, '', sc[0], -1, optLocal)
-      return n + (firstJump > 0 ? firstJump : 1)
-    }
-    return n + 1
-  }
-
-  return null
-}
-
-const createActiveCheck = ({ githubCheck, bracketCheck, defaultCheck }) => {
-  return (state, n, hrType, sc, checked) => {
-    const token = state.tokens[n]
-    const tokenType = token?.type
-    // Priority contract: github > bracket > standard.
-    // GitHub checks are exclusive on blockquote_open tokens.
-    if (tokenType === 'blockquote_open') {
-      if (!githubCheck) return false
-      return githubCheck(state, n, hrType, sc, checked)
-    }
-    if (!isStandardContainerLeadToken(tokenType)) {
-      return false
-    }
-    if (bracketCheck && bracketCheck(state, n, hrType, sc, checked)) {
-      return true
-    }
-    return defaultCheck(state, n, hrType, sc, checked)
-  }
+const createActiveCheck = (findLabel) => (state, n, hrType, matches, continued) => {
+  if (!isStandardContainerLeadToken(state.tokens[n]?.type)) return false
+  const label = findLabel(state, n)
+  if (!label) return false
+  const end = resolveContainerRangeEnd(state.tokens, n, hrType)
+  if (end < 0) return false
+  matches.push({ ...label, range: [n, end], continued })
+  return true
 }
 
 const createContainerRangeChecker = (activeCheck) => (state, n, hrType, sc) => {
@@ -896,603 +569,237 @@ const createContainerRangeChecker = (activeCheck) => (state, n, hrType, sc) => {
 const createContainerApplier = (semantics, featureHelpers) => {
   const applyStandardContainer = createStandardContainerApplier(semantics)
   const applyHeadingTitlepageContainer = setHeadingTitlepageContainer(semantics)
-  return (state, n, hrType, sc, sci, optLocal) => {
-    if (sc.isGitHubAlert && featureHelpers.github?.setGitHubAlertsSemanticContainer) {
-      return featureHelpers.github.setGitHubAlertsSemanticContainer(state, n, hrType, sc, sci, optLocal)
+  return (state, hrType, sc, sci, optLocal, edits) => {
+    if (sc.isGitHubAlert) {
+      return featureHelpers.github.setGitHubAlertsSemanticContainer(state, sc, optLocal, edits)
     }
-    if (sc.isBracketFormat && featureHelpers.bracket?.setBracketSemanticContainer) {
-      return featureHelpers.bracket.setBracketSemanticContainer(state, n, hrType, sc, sci, optLocal)
+    if (sc.isBracketFormat) {
+      return featureHelpers.bracket.setBracketSemanticContainer(state, hrType, sc, sci, optLocal, edits)
     }
     if (sc.isHeadingTitlepage) {
-      return applyHeadingTitlepageContainer(state, hrType, sc, sci)
+      return applyHeadingTitlepageContainer(state, hrType, sc, sci, optLocal, edits)
     }
-    return applyStandardContainer(state, hrType, sc, sci, optLocal)
+    return applyStandardContainer(state, hrType, sc, sci, optLocal, edits)
   }
 }
 
 const createContainerWalker = (activeCheck, findHeadingSectionContainer, checkContainerRanges, applyContainer) => (
-  state,
-  n,
-  cn,
-  optLocal,
-  runtimePlan,
-  appliedHrCandidateStartLineSet,
-  appliedGitHubCandidateLineSet
+  state, opt, runtimePlan, appliedHrLines
 ) => {
-  const tokens = state.tokens
-  const hrStartLineKeySet = runtimePlan?.hrStartLineKeySet
-  const githubCandidateLineSet = runtimePlan?.githubCandidateLineSet
-  const allowGitHubBlockquote = !!optLocal.githubTypeContainer
-  const allowStandaloneParagraph = !optLocal.requireHrAtOneParagraph
-  const allowHeadingSection = !!optLocal.headingSectionContainer
+  const { tokens } = state
+  const { hrStartLineKeySet, githubCandidateLineSet } = runtimePlan
+  const matches = []
+  const edits = []
+  let checkedEnds
+  let pendingEnd
 
-  const prevToken = tokens[n-1]
-  const token = tokens[n]
-  const tokenType = token?.type
-  if (isAppliedHrCandidateLeadToken(token, appliedHrCandidateStartLineSet)) {
-    return n + 1
-  }
-  if (n === 0 || prevToken.type !== 'hr') {
-    if (!isStandaloneWalkTargetToken(tokenType, allowStandaloneParagraph, allowGitHubBlockquote, allowHeadingSection)) {
-      return n + 1
+  for (let n = 0; n <= tokens.length; n++) {
+    const token = tokens[n]
+    let previous
+    // Close inner sections first, before a sibling opener at the same
+    // position. At EOF the anchor of every remaining section is undefined.
+    while (pendingEnd && pendingEnd.before === token) {
+      const { close, parent } = pendingEnd
+      close.index = n
+      edits.push(close)
+      previous = close.insert[0]
+      pendingEnd = parent
     }
-    const nextIndex = tryApplyStandaloneContainer(
-      state,
-      tokens,
-      n,
-      token,
-      cn,
-      optLocal,
-      activeCheck,
-      findHeadingSectionContainer,
-      applyContainer,
-      githubCandidateLineSet,
-      appliedGitHubCandidateLineSet,
-      n > 0
-    )
-    if (nextIndex !== null) return nextIndex
-    return n + 1
-  }
+    if (!token) break
+    const type = token.type
+    if (!isStandardContainerLeadToken(type)) continue
 
-  if (!isHrDelimitedWalkTargetToken(tokenType, allowGitHubBlockquote)) {
-    return n + 1
-  }
+    const line = token.map?.[0]
+    if (appliedHrLines?.has(line)) continue
+    if (type === 'paragraph_open' && githubCandidateLineSet?.has(line)) continue
 
-  const hrType = getHrTypeFromMarkup(prevToken.markup || '')
+    previous ??= tokens[n - 1]
+    if (previous?.type === 'hr') {
+      const hrType = getHrTypeFromMarkup(previous.markup)
+      if (hrStartLineKeySet && Number.isInteger(line) && !hrStartLineKeySet.has(createHrCandidateKey(line, hrType))) {
+        continue
+      }
 
-  if (hrStartLineKeySet && token?.map && Number.isInteger(token.map[0])) {
-    const hrCandidateKey = createHrCandidateKey(token.map[0], hrType)
-    if (!hrStartLineKeySet.has(hrCandidateKey)) {
-      return n + 1
+      // Unplanned ranges are resolved against the live array, including
+      // continued containers that share their separating rule.
+      matches.length = 0
+      if (!checkContainerRanges(state, n, hrType, matches)) continue
+      for (const match of matches) match.openHr = tokens[match.range[0] - 1]
+      const last = matches.at(-1)
+      last.closeHr = tokens[last.range[1]]
+      checkedEnds ??= new Set()
+      for (let i = 0; i < matches.length; i++) {
+        applyContainer(state, hrType, matches[i], i, opt)
+        checkedEnds.add(matches[i].range[1] + i + 1)
+      }
+      continue
     }
-  }
 
-  const sc = []
-  if (!checkContainerRanges(state, n, hrType, sc)) {
-    return n + 1
-  }
+    if (type === 'heading_open') {
+      const heading = findHeadingSectionContainer?.(state, n, opt)
+      if (heading) {
+        applyContainer(state, '', heading, -1, opt, edits)
+        // Keep the opening edit in place. Anchor its close to a token so
+        // intervening fallback conversions cannot invalidate its index.
+        const close = edits.pop()
+        pendingEnd = { before: tokens[close.index], close, parent: pendingEnd }
+      }
+      continue
+    }
 
-  let firstJump = 0
-  for (let sci = 0; sci < sc.length; sci++) {
-    const jump = applyContainer(state, n, hrType, sc[sci], sci, optLocal)
-    if (sci === 0) firstJump = jump
-    cn.add(sc[sci].range[1] + sci + 1)
+    if (opt.requireHrAtOneParagraph || previous?.type === 'list_item_open' || checkedEnds?.has(n - 1)) continue
+    matches.length = 0
+    if (!activeCheck(state, n, '', matches, false)) continue
+    applyContainer(state, '', matches[0], -1, opt, edits)
+    // The paragraph has consumed its marker. Keep child blocks of other
+    // containers available for nested conversions.
+    n += 2
   }
-  return n + (firstJump > 0 ? firstJump : 1)
+  applyBlockEdits(tokens, edits)
 }
 
-const buildHrCandidateTokenIndex = (tokens, startKeySet, endKeySet) => {
-  const startIndexByKey = new Map()
-  const endIndexByKey = new Map()
-  const targetStartCount = startKeySet?.size || 0
-  const targetEndCount = endKeySet?.size || 0
+// Both planners emit matches in source order. Resolve inner labels first,
+// keeping the document indexes stable until all wrappers have been placed.
+const applyPlannedEdits = (state, opt, applyContainer, hr, github) => {
+  let h = hr?.length ?? 0
+  let g = github?.length ?? 0
+  if (!h && !g) return
 
-  if (targetStartCount === 0 && targetEndCount === 0) {
-    return { startIndexByKey, endIndexByKey }
-  }
-
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i]
-    if (
-      targetEndCount > endIndexByKey.size
-      && token?.type === 'hr'
-      && token?.map
-      && Number.isInteger(token.map[0])
-    ) {
-      const hrType = getHrTypeFromMarkup(token.markup || '')
-      if (hrType) {
-        const key = createHrCandidateKey(token.map[0], hrType)
-        if (endKeySet.has(key)) {
-          endIndexByKey.set(key, i)
-        }
-      }
-    }
-
-    if (
-      targetStartCount > startIndexByKey.size
-      && i > 0
-      && token?.map
-      && Number.isInteger(token.map[0])
-    ) {
-      const prev = tokens[i - 1]
-      if (prev?.type === 'hr') {
-        const hrType = getHrTypeFromMarkup(prev.markup || '')
-        if (hrType) {
-          const key = createHrCandidateKey(token.map[0], hrType)
-          if (startKeySet.has(key) && !startIndexByKey.has(key)) {
-            startIndexByKey.set(key, i)
-          }
-        }
-      }
-    }
-
-    if (
-      endIndexByKey.size >= targetEndCount
-      && startIndexByKey.size >= targetStartCount
-    ) {
-      break
-    }
-  }
-
-  return { startIndexByKey, endIndexByKey }
-}
-
-const buildBlockquoteTokenIndexByLine = (tokens, candidateLineSet) => {
-  const indexByLine = new Map()
-  const targetLineCount = candidateLineSet?.size || 0
-  if (targetLineCount === 0) return indexByLine
-
-  for (let i = 0; i < tokens.length; i++) {
-    const token = tokens[i]
-    if (token?.type !== 'blockquote_open') continue
-    if (!token?.map || !Number.isInteger(token.map[0])) continue
-    const line = token.map[0]
-    if (candidateLineSet.has(line) && !indexByLine.has(line)) {
-      indexByLine.set(line, i)
-      if (indexByLine.size >= targetLineCount) {
-        break
-      }
-    }
-  }
-  return indexByLine
-}
-
-const mergePlannedEditsDescending = (left, right) => {
-  const leftLength = Array.isArray(left) ? left.length : 0
-  const rightLength = Array.isArray(right) ? right.length : 0
-  if (leftLength === 0) return rightLength ? right : null
-  if (rightLength === 0) return left
-
-  const merged = new Array(leftLength + rightLength)
-  let li = 0
-  let ri = 0
-  let mi = 0
-  while (li < leftLength && ri < rightLength) {
-    if (left[li].groupTokenStart >= right[ri].groupTokenStart) {
-      merged[mi++] = left[li++]
+  const edits = []
+  while (h || g) {
+    // A plugin may have inserted blocks between a quote and its marker.
+    // Compare the actual insertion positions to keep the edits ordered.
+    if (!g || (h && hr[h - 1].range[0] >= github[g - 1].paragraphOpenIndex)) {
+      const sc = hr[--h]
+      applyContainer(state, sc.hrType, sc, 0, opt, edits)
     } else {
-      merged[mi++] = right[ri++]
+      const sc = github[--g]
+      applyContainer(state, '', sc, -1, opt, edits)
     }
   }
-  while (li < leftLength) merged[mi++] = left[li++]
-  while (ri < rightLength) merged[mi++] = right[ri++]
-  return merged
-}
-
-const createPlannedEditDeltaIndex = (plannedEdits) => {
-  const positions = []
-  for (let i = plannedEdits.length - 1; i >= 0; i--) {
-    const position = plannedEdits[i]?.groupTokenStart
-    if (!Number.isInteger(position)) continue
-    if (positions.length === 0 || positions[positions.length - 1] !== position) {
-      positions.push(position)
-    }
-  }
-  const tree = new Int32Array(positions.length + 1)
-
-  const lowerBound = (value) => {
-    let low = 0
-    let high = positions.length
-    while (low < high) {
-      const middle = (low + high) >>> 1
-      if (positions[middle] < value) low = middle + 1
-      else high = middle
-    }
-    return low
-  }
-
-  return {
-    add(position, delta) {
-      let index = lowerBound(position) + 1
-      while (index < tree.length) {
-        tree[index] += delta
-        index += index & -index
-      }
-    },
-    sumBefore(position) {
-      let index = lowerBound(position)
-      let sum = 0
-      while (index > 0) {
-        sum += tree[index]
-        index -= index & -index
-      }
-      return sum
-    },
-  }
-}
-
-const adjustPlannedEditTokenIndexes = (edit, deltaIndex) => {
-  const sc = edit?.sc
-  if (!sc || !deltaIndex) return
-  const adjust = (value) => Number.isInteger(value)
-    ? value + deltaIndex.sumBefore(value)
-    : value
-
-  if (Array.isArray(sc.range) && Number.isInteger(sc.range[1])) {
-    sc.range[1] = adjust(sc.range[1])
-  }
-  sc.paragraphOpenIndex = adjust(sc.paragraphOpenIndex)
-  sc.paragraphInlineIndex = adjust(sc.paragraphInlineIndex)
-  sc.paragraphCloseIndex = adjust(sc.paragraphCloseIndex)
-  if (Array.isArray(sc.fenceTokenIndexes)) {
-    for (let i = 0; i < sc.fenceTokenIndexes.length; i++) {
-      sc.fenceTokenIndexes[i] = adjust(sc.fenceTokenIndexes[i])
-    }
-  }
-}
-
-const applyPlannedEdits = (state, optLocal, applyContainer, plannedEdits) => {
-  if (!Array.isArray(plannedEdits) || plannedEdits.length === 0) return
-
-  let deltaIndex = null
-  let pendingDeltaPosition = null
-  let pendingDelta = 0
-  for (let i = 0; i < plannedEdits.length; i++) {
-    const edit = plannedEdits[i]
-    const editPosition = edit.groupTokenStart
-    if (pendingDeltaPosition !== null && editPosition !== pendingDeltaPosition) {
-      if (pendingDelta !== 0) {
-        if (!deltaIndex) deltaIndex = createPlannedEditDeltaIndex(plannedEdits)
-        deltaIndex.add(pendingDeltaPosition, pendingDelta)
-      }
-      pendingDeltaPosition = null
-      pendingDelta = 0
-    }
-    adjustPlannedEditTokenIndexes(edit, deltaIndex)
-    const previousLength = state.tokens.length
-    applyContainer(state, edit.groupTokenStart, edit.hrType, edit.sc, edit.sci, optLocal)
-    const delta = state.tokens.length - previousLength
-    if (pendingDeltaPosition === null) pendingDeltaPosition = editPosition
-    pendingDelta += delta
-  }
+  // Only shared hr openings and GitHub marker paragraphs change length.
+  applyBlockEdits(state.tokens, edits.reverse())
 }
 
 const createFrontmatterTitlepageApplier = (findFrontmatterTitlepage, applyContainer) => (state, optLocal) => {
-  if (!optLocal.frontmatterTitlepage) return false
-
-  const sc = findFrontmatterTitlepage(state)
+  const sc = findFrontmatterTitlepage(state, optLocal.headingBoundaries)
   if (!sc) return false
 
-  applyContainer(state, sc.range[0], '', sc, -1, optLocal)
+  applyContainer(state, '', sc, -1, optLocal)
   return true
 }
 
 const createHrCandidatePlanner = (findHrCandidateSemantic) => (state, runtimePlan) => {
-  const candidates = runtimePlan?.hrCandidates
-  if (!Array.isArray(candidates) || candidates.length === 0) {
-    return EMPTY_HR_CANDIDATE_PLAN
-  }
+  const plannedEdits = []
+  const appliedStartLineSet = new Set()
+  const openEdits = []
 
-  const candidateKeys = new Array(candidates.length)
-  let startKeySet = null
-  let endKeySet = null
-  let validCandidateCount = 0
-  let handledAll = true
-
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i]
-    const startLine = candidate?.startLine
-    const endHrLine = candidate?.endHrLine
-    const hrType = candidate?.hrType
-    if (!Number.isInteger(startLine) || !Number.isInteger(endHrLine)) {
-      handledAll = false
-      continue
-    }
-    if (hrType !== '*' && hrType !== '-' && hrType !== '_') {
-      handledAll = false
-      continue
-    }
-
-    if (!Number.isInteger(candidate?.startTokenIndex) || !Number.isInteger(candidate?.endTokenIndex)) {
-      if (!startKeySet) {
-        startKeySet = new Set()
-        endKeySet = new Set()
-      }
-      const startKey = createHrCandidateKey(startLine, hrType)
-      const endKey = createHrCandidateKey(endHrLine, hrType)
-      candidateKeys[i] = { startKey, endKey }
-      startKeySet.add(startKey)
-      endKeySet.add(endKey)
-    }
-    validCandidateCount++
-  }
-
-  if (validCandidateCount === 0) {
-    return { handledAll, appliedStartLineSet: null, plannedEdits: null }
-  }
-
-  const tokenIndex = startKeySet
-    ? buildHrCandidateTokenIndex(state.tokens, startKeySet, endKeySet)
-    : null
-  const matchedByCandidate = new Array(candidates.length)
-
-  for (let i = 0; i < candidates.length; i++) {
-    const candidate = candidates[i]
-    const keys = candidateKeys[i]
-    const startLine = candidate.startLine
-    const hrType = candidate.hrType
-    const startTokenIndex = candidate?.startTokenIndex
-    const endTokenIndex = candidate?.endTokenIndex
-    const n = Number.isInteger(startTokenIndex)
-      ? startTokenIndex
-      : tokenIndex?.startIndexByKey.get(keys.startKey)
-    if (!Number.isInteger(n)) {
-      handledAll = false
-      continue
-    }
-
-    const re = Number.isInteger(endTokenIndex)
-      ? endTokenIndex
-      : tokenIndex?.endIndexByKey.get(keys.endKey)
-    if (!Number.isInteger(re) || re < n) {
-      handledAll = false
-      continue
-    }
-
+  // Only normalizeHrRuntimePlan produces these private candidates. It has
+  // already paired actual hr tokens and recorded both live token indexes.
+  for (const candidate of runtimePlan.hrCandidates) {
+    const { startLine, hrType, startTokenIndex: n, endTokenIndex: re } = candidate
     const matchedSemantic = findHrCandidateSemantic(state, n)
     if (!matchedSemantic) {
       continue
     }
 
-    matchedByCandidate[i] = {
-      groupTokenStart: n,
-      startLine,
-      sc: {
-        ...matchedSemantic,
-        range: [n, re],
-        hrType,
-      },
-    }
-  }
-
-  const groups = []
-  let runStart = -1
-  for (let i = 0; i <= matchedByCandidate.length; i++) {
-    const current = i < matchedByCandidate.length ? matchedByCandidate[i] : null
-    if (current) {
-      if (runStart === -1) {
-        runStart = i
-        continue
-      }
-      const prevMatched = matchedByCandidate[i - 1]
-      const prevCandidate = candidates[i - 1]
-      const currentCandidate = candidates[i]
-      const isContiguous = (
-        !!prevMatched
-        && !!prevCandidate
-        && !!currentCandidate
-        && prevCandidate.endHrLine === currentCandidate.openHrLine
-        && prevCandidate.hrType === currentCandidate.hrType
-      )
-      if (isContiguous) {
-        continue
+    // A shared hr closes the previous container and opens this one. Keep
+    // it in place until the earlier edit runs, even across nested siblings.
+    let continued = false
+    while (openEdits.length && openEdits.at(-1).range[1] < n) {
+      const previous = openEdits.pop()
+      if (previous.range[1] === n - 1) {
+        continued = true
+        previous.closeHr = null
       }
     }
-
-    if (runStart !== -1) {
-      const runEnd = i - 1
-      const first = matchedByCandidate[runStart]
-      if (first) {
-        const scGroup = []
-        for (let ri = runStart; ri <= runEnd; ri++) {
-          const matched = matchedByCandidate[ri]
-          if (!matched) continue
-          scGroup.push({
-            ...matched.sc,
-            startLine: matched.startLine,
-            continued: ri > runStart,
-          })
-        }
-        if (scGroup.length > 0) {
-          groups.push({
-            groupTokenStart: first.groupTokenStart,
-            scGroup,
-          })
-        }
-      }
-      runStart = -1
+    if (openEdits.length && re > openEdits.at(-1).range[1]) {
+      // Crossing boundaries cannot form nested HTML. Do not retry in the walker.
+      runtimePlan.hrStartLineKeySet?.delete(createHrCandidateKey(startLine, hrType))
+      continue
     }
-    if (current) {
-      runStart = i
+    const sc = {
+      ...matchedSemantic,
+      range: [n, re],
+      hrType,
+      continued,
+      openHr: state.tokens[n - 1],
+      closeHr: state.tokens[re],
     }
-  }
-
-  if (groups.length === 0) {
-    return { handledAll, appliedStartLineSet: null, plannedEdits: null }
-  }
-
-  const appliedStartLineSet = new Set()
-  const plannedEdits = []
-  for (let gi = groups.length - 1; gi >= 0; gi--) {
-    const group = groups[gi]
-    for (let sci = 0; sci < group.scGroup.length; sci++) {
-      const startLine = group.scGroup[sci].startLine
-      if (Number.isInteger(startLine)) {
-        appliedStartLineSet.add(startLine)
-      }
-      plannedEdits.push({
-        groupTokenStart: group.groupTokenStart,
-        hrType: group.scGroup[sci].hrType,
-        sc: group.scGroup[sci],
-        sci,
-      })
-    }
+    openEdits.push(sc)
+    appliedStartLineSet.add(startLine)
+    plannedEdits.push(sc)
   }
 
   return {
-    handledAll,
-    appliedStartLineSet: appliedStartLineSet.size > 0 ? appliedStartLineSet : null,
+    appliedStartLineSet: appliedStartLineSet.size ? appliedStartLineSet : null,
     plannedEdits,
   }
 }
 
-const createGitHubCandidatePlanner = (githubCheck) => (state, runtimePlan) => {
-  if (typeof githubCheck !== 'function') return EMPTY_GITHUB_CANDIDATE_PLAN
-  const candidateLineSet = runtimePlan?.githubCandidateLineSet
-  if (!candidateLineSet || candidateLineSet.size === 0) return EMPTY_GITHUB_CANDIDATE_PLAN
-
-  const tokenIndexByLine = buildBlockquoteTokenIndexByLine(state.tokens, candidateLineSet)
-  const matchedCandidates = []
-  let handledAll = true
-
-  for (const line of candidateLineSet) {
-    const tokenIndex = tokenIndexByLine.get(line)
-    if (tokenIndex === undefined) {
-      handledAll = false
-      continue
-    }
-
-    const sc = []
-    if (!githubCheck(state, tokenIndex, '', sc, false) || sc.length === 0) {
-      handledAll = false
-      continue
-    }
-    matchedCandidates.push({ tokenIndex, sc: sc[0] })
-  }
-
-  if (matchedCandidates.length === 0) return { handledAll, appliedLineSet: null, plannedEdits: null }
-
-  const appliedLineSet = new Set()
-  const plannedEdits = new Array(matchedCandidates.length)
-  for (let i = matchedCandidates.length - 1, pi = 0; i >= 0; i--, pi++) {
-    const candidate = matchedCandidates[i]
-    const token = state.tokens[candidate.tokenIndex]
-    const line = token?.map?.[0]
-    if (Number.isInteger(line)) appliedLineSet.add(line)
-    plannedEdits[pi] = {
-      groupTokenStart: candidate.tokenIndex,
-      hrType: '',
-      sc: candidate.sc,
-      sci: -1,
+const createGitHubCandidatePlanner = (githubCheck) => (state, candidateLineSet) => {
+  const remaining = new Set(candidateLineSet)
+  const plannedEdits = []
+  const tokens = state.tokens
+  for (let i = 0; i < tokens.length && remaining.size; i++) {
+    const token = tokens[i]
+    if (token.type !== 'blockquote_open') continue
+    const line = token.map?.[0]
+    // Nested quotes can start on the same line. Only consume a successful
+    // match, so an outer quote cannot mask the inner alert.
+    if (remaining.has(line) && githubCheck(state, i, plannedEdits)) {
+      remaining.delete(line)
     }
   }
-
-  return {
-    handledAll,
-    appliedLineSet: appliedLineSet.size > 0 ? appliedLineSet : null,
-    plannedEdits,
-  }
+  // Preserve the env Set and expose only resolved alerts to later rules.
+  for (const line of remaining) candidateLineSet.delete(line)
+  return plannedEdits
 }
 
 const createContainerRunner = (walkContainers, planHrCandidates, planGitHubCandidates, applyContainer, applyFrontmatterTitlepage) => (state, optLocal, runtimePlan = EMPTY_RUNTIME_PLAN) => {
-  const hrCandidatePlan = runtimePlan?.hrCandidates
-    ? planHrCandidates(state, runtimePlan)
-    : EMPTY_HR_CANDIDATE_PLAN
-  const githubCandidatePlan = (
-    optLocal.githubTypeContainer && runtimePlan?.githubCandidateLineSet
-    ? planGitHubCandidates(state, runtimePlan)
+  const hrCandidatePlan = runtimePlan.hrCandidates ? planHrCandidates(state, runtimePlan) : null
+  const githubEdits = planGitHubCandidates && runtimePlan.githubCandidateLineSet
+    ? planGitHubCandidates(state, runtimePlan.githubCandidateLineSet)
     : null
-  )
-  const plannedEdits = mergePlannedEditsDescending(
-    hrCandidatePlan?.plannedEdits,
-    githubCandidatePlan?.plannedEdits
-  )
-  applyPlannedEdits(state, optLocal, applyContainer, plannedEdits)
-  if (applyFrontmatterTitlepage) {
+  applyPlannedEdits(state, optLocal, applyContainer, hrCandidatePlan?.plannedEdits, githubEdits)
+  if (optLocal.frontmatterTitlepage && applyFrontmatterTitlepage) {
     applyFrontmatterTitlepage(state, optLocal)
   }
 
-  const appliedHrCandidateStartLineSet = hrCandidatePlan?.appliedStartLineSet || null
-  const appliedGitHubCandidateLineSet = githubCandidatePlan?.appliedLineSet || null
+  if (optLocal.requireHrAtOneParagraph && !optLocal.headingSectionContainer) return true
 
-  if (optLocal.requireHrAtOneParagraph && !optLocal.headingSectionContainer) {
-    const hrHandled = (
-      !runtimePlan.hrStartLineKeySet
-      || runtimePlan.hrStartLineKeySet.size === 0
-      || !!hrCandidatePlan?.handledAll
-    )
-    const githubHandled = (
-      !optLocal.githubTypeContainer
-      || !runtimePlan.githubCandidateLineSet
-      || runtimePlan.githubCandidateLineSet.size === 0
-      || !!githubCandidatePlan?.handledAll
-    )
-    if (hrHandled && githubHandled) return true
-  }
-
-  let n = 0
-  const cn = new Set()
-  let tokensLength = state.tokens.length
-  while (n < tokensLength) {
-    n = walkContainers(
-      state,
-      n,
-      cn,
-      optLocal,
-      runtimePlan,
-      appliedHrCandidateStartLineSet,
-      appliedGitHubCandidateLineSet
-    )
-    tokensLength = state.tokens.length
-  }
+  walkContainers(state, optLocal, runtimePlan, hrCandidatePlan?.appliedStartLineSet)
   return true
 }
 
-const createSemanticEngine = (semantics, opt, featureHelpers, semanticLeadCandidates, semanticAliasPatternLists) => {
-  const semanticsReg = buildSemanticsReg(semantics, semanticAliasPatternLists)
-  const headingNoJointReg = opt.requireHeadingLabelJoint
+const createSemanticEngine = (semantics, opt) => {
+  const leads = buildSemanticLeadCandidates(semantics)
+  const bracket = opt.allowBracketJoint ? createBracketFormat(semantics, leads) : null
+  const github = opt.githubTypeContainer ? createGitHubTypeContainer(semantics, leads) : null
+  const findLabel = createLabelMatcher(semantics, leads, bracket?.findBracketSemanticMatch)
+  const findHeadingNoJointSemantic = opt.requireHeadingLabelJoint
     ? null
-    : buildExactSemanticLabelRegexes(semantics, semanticAliasPatternLists)
-  const { checkStandardLabel: semanticLabelMatcher, findMatchedSemantic } = createLabelMatcher(
-    semantics,
-    semanticsReg,
-    semanticLeadCandidates
-  )
-  const findHeadingNoJointSemantic = headingNoJointReg
-    ? createHeadingNoJointMatcher(
-        semantics,
-        headingNoJointReg,
-        opt.headingLabelWithoutJointDenySemanticSet,
-        semanticLeadCandidates
-      )
-    : null
-  const githubCheck = opt.githubTypeContainer ? featureHelpers.github?.checkGitHubAlertsCore : null
-  const bracketCheck = opt.allowBracketJoint ? featureHelpers.bracket?.checkBracketSemanticContainerCore : null
-  const activeCheck = createActiveCheck({ githubCheck, bracketCheck, defaultCheck: semanticLabelMatcher })
+    : createHeadingNoJointMatcher(semantics, opt.headingLabelWithoutJointDenySemanticSet, leads)
+  const githubCheck = github?.checkGitHubAlertsCore
+  const activeCheck = createActiveCheck(findLabel)
   const checkContainerRanges = createContainerRangeChecker(activeCheck)
-  const applyContainer = createContainerApplier(semantics, featureHelpers)
-  const findBracketSemanticMatch = opt.allowBracketJoint ? featureHelpers.bracket?.findBracketSemanticMatch : null
-  const findNonGitHubSemantic = createSemanticFinder([
-    findMatchedSemantic,
-    findBracketSemanticMatch,
-  ])
+  const applyContainer = createContainerApplier(semantics, { bracket, github })
   const findHeadingTitlepageSemantic = createHeadingTitlepageMatcher(semantics)
   const findHrSemantic = createSemanticFinder([
     findHeadingTitlepageSemantic,
     findHeadingNoJointSemantic,
-    findMatchedSemantic,
-    findBracketSemanticMatch,
+    findLabel,
   ])
   const findFrontmatterTitlepage = createFrontmatterTitlepageFinder(semantics, findHeadingTitlepageSemantic)
   const applyFrontmatterTitlepage = findFrontmatterTitlepage
     ? createFrontmatterTitlepageApplier(findFrontmatterTitlepage, applyContainer)
     : null
   const findHeadingSectionContainer = opt.headingSectionContainer
-    ? createHeadingSectionFinder(findNonGitHubSemantic)
+    ? createHeadingSectionFinder(findLabel)
     : null
   const walkContainers = createContainerWalker(activeCheck, findHeadingSectionContainer, checkContainerRanges, applyContainer)
   const planHrCandidates = createHrCandidatePlanner(findHrSemantic)
-  const planGitHubCandidates = createGitHubCandidatePlanner(githubCheck)
+  const planGitHubCandidates = githubCheck ? createGitHubCandidatePlanner(githubCheck) : null
   const semanticContainer = createContainerRunner(
     walkContainers,
     planHrCandidates,
@@ -1500,7 +807,7 @@ const createSemanticEngine = (semantics, opt, featureHelpers, semanticLeadCandid
     applyContainer,
     applyFrontmatterTitlepage
   )
-  return { semanticContainer }
+  return { semanticContainer, githubAlertsBlock: github?.githubAlertsBlock }
 }
 const SAFE_CORE_ANCHOR_FALLBACK_ORDER = [
   'text_join',
@@ -1510,7 +817,7 @@ const SAFE_CORE_ANCHOR_FALLBACK_ORDER = [
 const hasCoreRule = (md, name) => (
   !!name
   && Array.isArray(md?.core?.ruler?.__rules__)
-  && md.core.ruler.__rules__.some((rule) => rule?.name === name)
+  && md.core.ruler.__rules__.some((rule) => rule?.name === name && rule.enabled !== false)
 )
 
 const registerCoreRuleAfterSafeAnchor = (md, ruleName, handler) => {
@@ -1553,12 +860,8 @@ const normalizePluginOptions = (option) => {
   const githubTypeInlineLabel = githubTypeContainer && enabled(input.githubTypeInlineLabel)
   const labelControl = enabled(input.labelControl)
 
-  let labelControlInlineFallback = false
-  if (labelControl) {
-    labelControlInlineFallback = input.labelControlInlineFallback === true
-      ? true
-      : (input.labelControlInlineFallback === false ? false : 'auto')
-  }
+  // Both true and "auto" defer to an active attrs rule at render time.
+  const labelControlInlineFallback = labelControl && input.labelControlInlineFallback !== false
 
   return {
     requireHrAtOneParagraph: enabled(input.requireHrAtOneParagraph),
@@ -1593,58 +896,26 @@ const mditSemanticContainer = (md, option) => {
   })
 
   const opt = normalizePluginOptions(option)
-  
-  const baseSemantics = buildSemantics(opt.languages)
-  const baseSemanticLeadCandidates = buildSemanticLeadCandidates(baseSemantics)
-  const baseSemanticAliasPatternLists = buildSemanticAliasPatternLists(baseSemantics)
-  const hrBlockCandidateCollector = createHrBlockCandidateCollector()
-  const baseBracket = opt.allowBracketJoint
-    ? createBracketFormat(baseSemantics, baseSemanticLeadCandidates, baseSemanticAliasPatternLists)
-    : null
-  const baseGithub = opt.githubTypeContainer
-    ? createGitHubTypeContainer(baseSemantics, baseSemanticLeadCandidates, baseSemanticAliasPatternLists)
-    : null
-  const baseFeatureHelpers = { bracket: baseBracket, github: baseGithub }
-  const { semanticContainer: baseSemanticContainer } = createSemanticEngine(
-    baseSemantics,
-    opt,
-    baseFeatureHelpers,
-    baseSemanticLeadCandidates,
-    baseSemanticAliasPatternLists
-  )
+  const baseSemantics = buildSemantics(opt.languages).map(sem => compileSemantic(sem, opt))
+  const { semanticContainer: baseSemanticContainer, githubAlertsBlock } = createSemanticEngine(baseSemantics, opt)
   const semanticNameByLower = buildSemanticNameMap(baseSemantics)
-  const resolveBaseAliasOwner = createBaseAliasOwnerResolver(
-    baseSemantics,
-    baseSemanticAliasPatternLists
-  )
+  const resolveBaseAliasOwner = createBaseAliasOwnerResolver(baseSemantics, semanticNameByLower)
   const scEngineCache = new Map()
   const mdStateRef = { meta: md?.meta, frontmatter: md?.frontmatter }
 
   const getSemanticContainerWithSc = (scConfig) => {
-    if (!scConfig || !scConfig.aliasBySemantic || scConfig.aliasBySemantic.size === 0) {
-      return baseSemanticContainer
-    }
-    const cacheKey = scConfig.aliasKey
+    const cacheKey = scConfig?.aliasKey
+    if (!cacheKey) return baseSemanticContainer
     const cached = scEngineCache.get(cacheKey)
     if (cached) return cached
 
-    const semanticsWithSc = mergeSemanticsWithScAliases(baseSemantics, scConfig.aliasBySemantic)
-    const semanticLeadCandidates = buildSemanticLeadCandidates(semanticsWithSc)
-    const semanticAliasPatternLists = buildSemanticAliasPatternLists(semanticsWithSc)
-    const bracket = opt.allowBracketJoint
-      ? createBracketFormat(semanticsWithSc, semanticLeadCandidates, semanticAliasPatternLists)
-      : null
-    const github = opt.githubTypeContainer
-      ? createGitHubTypeContainer(semanticsWithSc, semanticLeadCandidates, semanticAliasPatternLists)
-      : null
-    const featureHelpers = { bracket, github }
-    const { semanticContainer } = createSemanticEngine(
-      semanticsWithSc,
-      opt,
-      featureHelpers,
-      semanticLeadCandidates,
-      semanticAliasPatternLists
-    )
+    const semantics = baseSemantics.map(sem => {
+      const additions = scConfig.aliasBySemantic.get(sem.name)
+      if (!additions) return sem
+      const literalAliases = additions.filter(alias => !sem.aliases.includes(alias))
+      return literalAliases.length ? compileSemantic({ ...sem, literalAliases }, opt) : sem
+    })
+    const { semanticContainer } = createSemanticEngine(semantics, opt)
 
     if (scEngineCache.size >= SC_ENGINE_CACHE_MAX) {
       const firstKey = scEngineCache.keys().next().value
@@ -1679,10 +950,10 @@ const mditSemanticContainer = (md, option) => {
     }
   })
 
-  if (opt.githubTypeContainer && baseGithub) {
-    md.block.ruler.before('blockquote', 'github_alerts', baseGithub.githubAlertsBlock)
+  if (githubAlertsBlock) {
+    md.block.ruler.before('blockquote', 'github_alerts', githubAlertsBlock)
   }
-  md.block.ruler.before('hr', 'semantic_container_hr_candidates', hrBlockCandidateCollector)
+  md.block.ruler.before('hr', 'semantic_container_hr_candidates', createHrBlockCandidateCollector())
 
   // Run late in core (after text_join when available).
   // Running too early can shift token positions for later core transforms.
