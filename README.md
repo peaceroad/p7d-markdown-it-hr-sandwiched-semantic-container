@@ -677,7 +677,7 @@ ID `head` and class `title`, and a paragraph with ID `body`. The label reads
 
 #### Captioned images and table notes
 
-With `@peaceroad/markdown-it-figure-with-p-caption` 0.24.1 and either attrs
+With `@peaceroad/markdown-it-figure-with-p-caption` 0.25.0 and either attrs
 plugin, keep one attribute group per target.
 
 ```markdown
@@ -710,10 +710,10 @@ renderer chooses the HTML element that receives them. With the standard
 markdown-it renderer in the tested ESM setup, `js {#code}` puts the ID on
 `pre` with the peaceroad fork and on `code` with upstream 5.0.1.
 
-With `@peaceroad/markdown-it-renderer-fence` 0.11.0, both attrs packages
-give the same default placement. For example, with
-`@peaceroad/markdown-it-figure-with-p-caption` also enabled, this input
-keeps each ID on its own block.
+With `@peaceroad/markdown-it-renderer-fence` 0.12.0 and
+`@peaceroad/markdown-it-figure-with-p-caption` 0.25.0, both attrs packages
+give the same default placement. In this example, `{samp}` marks the Bash
+session as terminal output while preserving its language class.
 
 ```markdown
 --- {#box}
@@ -722,7 +722,7 @@ Note: Run the command.
 
 Terminal. Current directory {#caption}
 
-~~~console {#output .demo start=7}
+~~~bash {samp #output .demo start=7}
 $ pwd
 /work
 ~~~
@@ -731,11 +731,15 @@ $ pwd
 ```
 
 The section has ID `box`, the `figcaption` has ID `caption`, and the `pre`
-has ID `output` and class `demo`. The inner `samp` carries `language-console`
-and `data-pre-start="7"`. Use `Code.` with a language such as `js` for a
-captioned `code` block. With figure-with-p-caption 0.24.1, use `samp`,
-`shell` or `console` for a terminal caption. A renderer-only tag override
-such as `bash {samp}` does not change that version's caption detection.
+has ID `output` and class `demo`. The inner `samp` carries `language-bash`
+and `data-pre-start="7"`.
+
+The figure plugin uses the renderer's `resolveTag(token)` to match captions.
+Pair `Terminal.` with `bash {samp}` for a transcript, or `Code.` with
+`shell {code}` for a script. If you filter attributes, allow `samp` and
+`code` for these overrides. With a renderer that lacks `resolveTag`, only
+the fence language determines the caption type. Use `samp`, `shell` or
+`console` for terminal captions in that case.
 
 For the earlier placement of general attributes on `code` or `samp`, pass
 `{ fenceAttrsOnPre: false }` to **renderer-fence**. The option of the same

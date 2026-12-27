@@ -38,9 +38,9 @@
   "devDependencies": {
     "@peaceroad/markdown-it-attrs": "5.0.1-p7d.2",
     "@peaceroad/markdown-it-cjk-breaks-mod": "^0.2.2",
-    "@peaceroad/markdown-it-figure-with-p-caption": "^0.24.1",
+    "@peaceroad/markdown-it-figure-with-p-caption": "^0.25.0",
     "@peaceroad/markdown-it-footnote-here": "^0.9.0",
-    "@peaceroad/markdown-it-renderer-fence": "^0.11.0",
+    "@peaceroad/markdown-it-renderer-fence": "^0.12.0",
     "@peaceroad/markdown-it-strong-ja": "^0.12.0",
     "markdown-it": "^15.2.1",
     "markdown-it-attrs": "^5.0.1",
